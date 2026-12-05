@@ -301,6 +301,37 @@ body {
   min-height: 0;
 }
 
+/* ---------- Tabs stay mounted (App.tsx ViewSlot) ----------
+   Each opened tab keeps its view; the hidden ones are stacked under the shown
+   one, not removed, so they keep their state and scroll position. A hidden view
+   isn't painted, laid out or clickable (content-visibility + inert). */
+.views {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+}
+.view-slot {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.view-slot.nested {
+  position: relative;
+  inset: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.view-slot.view-hidden,
+.view-slot.nested.view-hidden {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+  content-visibility: hidden;
+}
+
 /* ---------- Sidebar (macOS source list) ---------- */
 .sidebar {
   width: 230px;

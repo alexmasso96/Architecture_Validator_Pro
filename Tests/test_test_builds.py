@@ -431,6 +431,38 @@ def test_run_command_stop_ends_the_child_processes():
     assert code != 0
 
 
+def test_a_build_on_windows_opens_no_console_window(monkeypatch):
+    """The app has no console, so cmd.exe would open an empty window of its own."""
+    seen = {}
+
+    class FakeProc:
+        stdout = iter(["built"])
+        pid = 1
+
+        def wait(self):
+            return 0
+
+    def fake_popen(args, **kw):
+        seen["args"], seen["kw"] = args, kw
+        return FakeProc()
+    monkeypatch.setattr(tb.sys, "platform", "win32")
+    monkeypatch.setattr(tb.subprocess, "Popen", fake_popen)
+    lines = []
+    code = tb.run_command(tb.build_argv("cmd", "make all", "C:\\b", ""), "C:\\b", "cmd",
+                          lines.append, threading.Event())
+    assert code == 0 and lines == ["built"]
+    assert seen["kw"]["creationflags"] & 0x08000000  # CREATE_NO_WINDOW
+    assert seen["kw"]["stdin"] == tb.subprocess.DEVNULL
+    assert "start_new_session" not in seen["kw"]
+
+
+def test_no_console_kwargs_only_on_windows(monkeypatch):
+    monkeypatch.setattr(tb.sys, "platform", "linux")
+    assert tb.no_console_kwargs() == {}
+    monkeypatch.setattr(tb.sys, "platform", "win32")
+    assert tb.no_console_kwargs()["creationflags"] & 0x08000000
+
+
 # -- changed project files ----------------------------------------------------
 def test_a_changed_makefile_is_built_with_and_put_back(fx):
     import hashlib as h

@@ -706,6 +706,12 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
   const [files, setFiles] = useState<string[]>([]);
   const [functions, setFunctions] = useState<SourceFunction[]>([]);
   const [sourceMsg, setSourceMsg] = useState<string | null>(null);
+  // Files and functions load separately: listing the functions reads every
+  // file, which takes a while on a large release, and the file tree needn't
+  // wait for it.
+  const [filesLoading, setFilesLoading] = useState(true);
+  const [functionsLoading, setFunctionsLoading] = useState(true);
+  const sourceSeq = useRef(0);
   const [fnFilter, setFnFilter] = useState("");
   const [tabs, setTabs] = useState<string[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -733,20 +739,30 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
   }, []);
 
   const loadSource = useCallback(() => {
-    Promise.all([
-      api.get<{ files: SourceFileInfo[] }>("/injection/source/files"),
-      api.get<{ functions: SourceFunction[] }>("/injection/source/functions"),
-    ])
-      .then(([f, fn]) => {
+    // Only the newest load counts: an older one may answer after it.
+    const seq = ++sourceSeq.current;
+    const current = () => seq === sourceSeq.current;
+    const fail = (e: unknown) => {
+      if (!current()) return;
+      setFiles([]);
+      setFunctions([]);
+      setSourceMsg((e as Error).message.replace(/^\d+: /, ""));
+    };
+    setFilesLoading(true);
+    setFunctionsLoading(true);
+    api.get<{ files: SourceFileInfo[] }>("/injection/source/files")
+      .then((f) => {
+        if (!current()) return;
         setFiles(f.files.map((x) => x.rel_path));
-        setFunctions(fn.functions);
-        setSourceMsg(null);
+        setSourceMsg(f.files.length ? null : "This release has no source files.");
       })
-      .catch((e) => {
-        setFiles([]);
-        setFunctions([]);
-        setSourceMsg((e as Error).message.replace(/^\d+: /, ""));
-      });
+      .catch(fail)
+      .finally(() => current() && setFilesLoading(false));
+    api.get<{ functions: SourceFunction[] }>("/injection/source/functions")
+      .then((fn) => current() && setFunctions(fn.functions))
+      // The file tree stays usable without them.
+      .catch(() => current() && setFunctions([]))
+      .finally(() => current() && setFunctionsLoading(false));
   }, []);
 
   const loadAgents = useCallback(() => {
@@ -1186,13 +1202,18 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
         <div className="chatx-explorer-body">
           {explorerTab === "files" && (
             sourceMsg ? <div className="chatx-empty">{sourceMsg}</div>
-              : files.length === 0 ? <div className="chatx-empty">Loading the release's source…</div>
+              : files.length === 0 ? (
+                <div className="chatx-empty">
+                  {filesLoading ? "Loading the release's source…" : "This release has no source files."}
+                </div>
+              )
               : <FileTreeView files={files} active={activeFile} onOpen={(f) => openFile(f)} />
           )}
           {explorerTab === "functions" && (
             <>
               <input className="chatx-filter" placeholder={`Filter ${functions.length} functions…`} value={fnFilter} onChange={(e) => setFnFilter(e.target.value)} />
-              {sourceMsg && <div className="chatx-empty">{sourceMsg}</div>}
+              {sourceMsg ? <div className="chatx-empty">{sourceMsg}</div>
+                : functionsLoading && functions.length === 0 && <div className="chatx-empty">Finding the functions…</div>}
               {fnMatches.map((f) => (
                 <button key={`${f.rel_path}:${f.name}:${f.line}`} className="chatx-fn" title={`${f.rel_path}:${f.line}`} onClick={() => openFile(f.rel_path, f.line, undefined, f.name)}>
                   <span className="chatx-fn-name">{f.name}</span>

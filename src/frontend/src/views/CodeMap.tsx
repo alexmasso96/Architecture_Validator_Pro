@@ -1102,6 +1102,8 @@ export function CodeMap({
     const NAV_SCHEME = "codemap";
     const linkProvider = monaco.languages.registerLinkProvider("c", {
       provideLinks(model: import("monaco-editor").editor.ITextModel) {
+        // Only in this editor: the other tabs' editors stay mounted too.
+        if (model !== editor.getModel()) return { links: [] };
         return {
           links: collect(model).map(({ fn, range }) => ({
             range,

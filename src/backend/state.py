@@ -426,6 +426,7 @@ class AppState:
         with self._lock:
             active_model = None
             active_release = None
+            active_release_id = None
             model_count = release_count = 0
             if self.arch_manager is not None:
                 active = self.arch_manager.get_active_model()
@@ -435,6 +436,7 @@ class AppState:
             if self.release_manager is not None:
                 active_r = self.release_manager.get_active_release()
                 active_release = active_r.name if active_r else None
+                active_release_id = active_r.id if active_r else None
                 active_release_is_baseline = bool(active_r and active_r.is_baseline)
                 release_count = len(self.release_manager.releases)
             return {
@@ -446,6 +448,7 @@ class AppState:
                 "can_edit": self.can_edit and not active_release_is_baseline,
                 "active_model": active_model,
                 "active_release": active_release,
+                "active_release_id": active_release_id,
                 "active_release_is_baseline": active_release_is_baseline,
                 "model_count": model_count,
                 "release_count": release_count,

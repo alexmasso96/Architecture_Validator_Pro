@@ -9,6 +9,7 @@ export interface ProjectStatus {
   can_edit: boolean;
   active_model: string | null;
   active_release: string | null;
+  active_release_id?: number | null;
   active_release_is_baseline?: boolean;
   model_count: number;
   release_count: number;

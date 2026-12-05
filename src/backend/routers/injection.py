@@ -441,6 +441,9 @@ def source_files(state: AppState = Depends(get_state)) -> dict:
 # Listing a release's functions reads every file, so it's kept until the source
 # changes. It isn't stored: the project's source can be encrypted.
 _functions_cache: dict = {"key": None, "functions": []}
+# One listing at a time: AI Chat and Test Code ask for it at the same time,
+# and each would otherwise read every file again while the first is still busy.
+_functions_lock = threading.Lock()
 
 
 @router.get("/source/functions")
@@ -451,17 +454,18 @@ def source_functions(state: AppState = Depends(get_state)) -> dict:
         provider = _production_provider(state)
         files = provider.list_files()
         key = tuple((sf.rel_path, sf.content_hash) for sf in files)
-        if _functions_cache["key"] != key:
-            found = []
-            for sf in files:
-                text = provider.read_file(sf.rel_path)
-                if text is None:
-                    continue
-                found.extend({"name": f.name, "rel_path": sf.rel_path,
-                              "line": f.line_start}
-                             for f in file_function_list(text, sf.rel_path))
-            _functions_cache.update(key=key, functions=found)
-        return {"functions": _functions_cache["functions"]}
+        with _functions_lock:
+            if _functions_cache["key"] != key:
+                found = []
+                for sf in files:
+                    text = provider.read_file(sf.rel_path)
+                    if text is None:
+                        continue
+                    found.extend({"name": f.name, "rel_path": sf.rel_path,
+                                  "line": f.line_start}
+                                 for f in file_function_list(text, sf.rel_path))
+                _functions_cache.update(key=key, functions=found)
+            return {"functions": _functions_cache["functions"]}
     return _guard(go)
 
 
@@ -750,7 +754,9 @@ def _stream_build(build_id: str, argv: list[str], cwd: Optional[str],
         proc = subprocess.Popen(
             test_builds.popen_args(argv), cwd=popen_cwd, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1,
-            encoding="utf-8", errors="replace")
+            encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+            # No empty console window on Windows: the output comes through the pipe.
+            **test_builds.no_console_kwargs())
     except (OSError, ValueError) as e:
         bus.publish("build", {"build_id": build_id, "event": "error",
                               "line": f"Failed to launch build: {e}"})

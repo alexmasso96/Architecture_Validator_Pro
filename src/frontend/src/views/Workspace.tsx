@@ -52,6 +52,7 @@ const MUTATING_JOBS = new Set([
 
 export function Workspace({
   status,
+  active = true,
   onReloadStatus,
   toast,
   importOpen,
@@ -65,6 +66,8 @@ export function Workspace({
   onSync,
 }: {
   status: ProjectStatus;
+  // False while another tab is shown: the view stays mounted but hidden.
+  active?: boolean;
   sync: SyncStatus | null;
   onSync: () => void;
   onReloadStatus: () => void;
@@ -104,14 +107,16 @@ export function Workspace({
   const searchRef = useRef<HTMLInputElement>(null);
 
   // ⌘/Ctrl+F (handled globally in App) fires this event; focus + select the box.
+  // Only while the Workspace is the tab shown.
   useEffect(() => {
+    if (!active) return;
     const onFocus = () => {
       searchRef.current?.focus();
       searchRef.current?.select();
     };
     window.addEventListener("focus-search-input", onFocus);
     return () => window.removeEventListener("focus-search-input", onFocus);
-  }, []);
+  }, [active]);
   const [manageOpen, setManageOpen] = useState(false);
   const [releaseMgrOpen, setReleaseMgrOpen] = useState(false);
   const [recentReleaseIds, setRecentReleaseIds] = useState<number[]>(() =>
@@ -275,17 +280,29 @@ export function Workspace({
   // Live-refresh when a port-mutating job finishes (the Re-match Symbols button,
   // or an import's auto-match) or another client changes the DB. Without this the
   // grid kept showing stale/empty Match cells until a manual model switch.
+  // While another tab is shown the refetch waits until the Workspace is shown
+  // again: other tabs change the database often (hooks, builds, tests), and
+  // reloading every port for each change would slow them down.
+  const staleRef = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   useSSE((e) => {
-    if (e.event === "db-changed") {
-      refreshAll();
-    } else if (
-      e.event === "job" &&
-      e.data?.status === "done" &&
-      MUTATING_JOBS.has(String(e.data?.kind))
-    ) {
+    const changed =
+      e.event === "db-changed" ||
+      (e.event === "job" &&
+        e.data?.status === "done" &&
+        MUTATING_JOBS.has(String(e.data?.kind)));
+    if (!changed) return;
+    if (activeRef.current) refreshAll();
+    else staleRef.current = true;
+  }, open);
+  useEffect(() => {
+    if (active && staleRef.current) {
+      staleRef.current = false;
       refreshAll();
     }
-  }, open);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
 
   const allRows = ports.data?.rows ?? [];
 

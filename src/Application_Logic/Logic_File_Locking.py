@@ -138,7 +138,10 @@ class FileLockManager:
                 try:
                     import subprocess
                     # Run tasklist command to check if PID exists
-                    out = subprocess.check_output(f'tasklist /FI "PID eq {pid}"', shell=True, text=True)
+                    out = subprocess.check_output(
+                        ["tasklist", "/FI", f"PID eq {pid}"], text=True,
+                        # No console window flashing up next to the app.
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     alive = str(pid) in out
                 except Exception:
                     alive = True

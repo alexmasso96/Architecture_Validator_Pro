@@ -851,6 +851,8 @@ export function TestCodeInjection({
       completionRegistered.current = true;
       const provider: import("monaco-editor").languages.CompletionItemProvider = {
         provideCompletionItems(model, position) {
+          // Only in this view's editor: the other tabs' editors stay mounted too.
+          if (model !== editorRef.current?.getModel()) return { suggestions: [] };
           const word = model.getWordUntilPosition(position);
           const range = {
             startLineNumber: position.lineNumber,

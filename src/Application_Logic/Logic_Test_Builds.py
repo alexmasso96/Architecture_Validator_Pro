@@ -614,12 +614,24 @@ def popen_args(argv: list):
     return argv
 
 
+def no_console_kwargs() -> dict:
+    """Popen arguments that keep a command from opening a console window.
+
+    The desktop app has no console of its own, so on Windows every console
+    program it starts (cmd.exe, powershell.exe, wsl.exe, taskkill) would open an
+    empty black window next to the app. The output is read through pipes, so the
+    window is never needed. Does nothing on other platforms."""
+    if sys.platform != "win32":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def _terminate_tree(proc: subprocess.Popen) -> None:
     """Stops a build and the compiler processes under its shell."""
     try:
         if sys.platform == "win32":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                           capture_output=True, check=False)
+                           capture_output=True, check=False, **no_console_kwargs())
         else:
             os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
@@ -630,12 +642,12 @@ def run_command(argv: list, cwd: Optional[str], terminal: str,
                 on_line: Callable[[str], None], stop: threading.Event) -> int:
     """Runs a command to the end or until ``stop`` is set, returning its exit code."""
     popen_cwd = None if (terminal == "wsl" or not cwd) else cwd
-    kwargs = {} if sys.platform == "win32" else {"start_new_session": True}
+    kwargs = no_console_kwargs() if sys.platform == "win32" else {"start_new_session": True}
     try:
         proc = subprocess.Popen(
             popen_args(argv), cwd=popen_cwd, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, encoding="utf-8",
-            errors="replace", **kwargs)
+            errors="replace", stdin=subprocess.DEVNULL, **kwargs)
     except (OSError, ValueError) as e:
         on_line(f"Failed to launch: {e}")
         return -1

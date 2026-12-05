@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api/client";
 import type { JobPayload, ProjectStatus, SyncOverview, SyncStatus } from "./api/types";
 import { useSSE } from "./api/useSSE";
@@ -19,6 +19,35 @@ import { TargetTests } from "./views/TargetTests";
 import { TestCodeInjection } from "./views/TestCodeInjection";
 import { TestDesign } from "./views/TestDesign";
 import { Workspace } from "./views/Workspace";
+
+// A tab's view. It stays mounted while hidden: hidden views keep their state
+// and scroll position, take no clicks or keyboard focus, and aren't painted.
+function ViewSlot({
+  active,
+  nested = false,
+  children,
+}: {
+  active: boolean;
+  nested?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={"view-slot" + (nested ? " nested" : "") + (active ? "" : " view-hidden")}
+      aria-hidden={active ? undefined : true}
+      // React 18 doesn't know `inert`; it passes it through as an attribute.
+      {...(active ? {} : { inert: "" })}
+    >
+      {children}
+    </div>
+  );
+}
+
+// Groups the views that show the active release, so they start afresh when
+// another release is opened.
+function ReleaseViews({ children }: { children: ReactNode }) {
+  return <>{children}</>;
+}
 
 function basename(path: string | null): string {
   if (!path) return "Untitled";
@@ -63,6 +92,22 @@ export default function App() {
   }, [reloadStatus]);
 
   const [injectionPage, setInjectionPage] = useState<"hooks" | "builds">("hooks");
+
+  // The tabs opened so far in this project: they stay mounted (see ViewSlot).
+  // Kept in refs and filled while rendering, so a tab shows on its first click.
+  const visitedFor = useRef<string | null>(null);
+  const visitedRef = useRef<Set<Tab>>(new Set());
+  const visitedInjectionRef = useRef<Set<"hooks" | "builds">>(new Set());
+  const projectKey = status?.open ? status.path ?? "" : null;
+  if (visitedFor.current !== projectKey) {
+    visitedFor.current = projectKey;
+    visitedRef.current = new Set();
+    visitedInjectionRef.current = new Set();
+  }
+  visitedRef.current.add(activeTab);
+  if (activeTab === "Test Injection") visitedInjectionRef.current.add(injectionPage);
+  const visited = visitedRef.current;
+  const visitedInjection = visitedInjectionRef.current;
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [syncOpen, setSyncOpen] = useState(false);
 
@@ -118,6 +163,13 @@ export default function App() {
         if (e.event === "sync") {
           setSync(e.data as SyncStatus);
           reloadStatus();
+        } else if (e.event === "db-changed") {
+          // The views of the active release follow status.active_release_id,
+          // whichever tab opened the other release.
+          const reason = String(e.data?.reason ?? "");
+          if (reason.startsWith("release-") || reason === "sync-pull" || reason === "open") {
+            reloadStatus();
+          }
         } else if (e.event === "lock" || e.event === "lock_lost") {
           reloadStatus();
           if (e.event === "lock_lost" || e.data?.lock_lost) {
@@ -281,9 +333,19 @@ export default function App() {
         onSave={save}
         canSave={canEdit}
         saving={saving}
-        onImport={() => setImportOpen(true)}
-        onImportProfile={() => setImportProfileOpen(true)}
-        onColumns={() => setColumnsOpen(true)}
+        // These dialogs belong to the Workspace, so it's shown with them.
+        onImport={() => {
+          setImportOpen(true);
+          setActiveTab("Workspace");
+        }}
+        onImportProfile={() => {
+          setImportProfileOpen(true);
+          setActiveTab("Workspace");
+        }}
+        onColumns={() => {
+          setColumnsOpen(true);
+          setActiveTab("Workspace");
+        }}
         onPrefs={() => setPrefsOpen(true)}
       />
 
@@ -310,67 +372,104 @@ export default function App() {
         </div>
       )}
 
-      {activeTab === "Workspace" ? (
-        <Workspace
-          status={status}
-          sync={sync}
-          onSync={() => setSyncOpen(true)}
-          onReloadStatus={reloadStatus}
-          toast={toast}
-          importOpen={importOpen}
-          importProfileOpen={importProfileOpen}
-          onCloseImport={() => setImportOpen(false)}
-          onCloseImportProfile={() => setImportProfileOpen(false)}
-          columnsOpen={columnsOpen}
-          onCloseColumns={() => setColumnsOpen(false)}
-          onShowInCodeMap={(fn) => {
-            setCodeMapFocus(fn);
-            setActiveTab("Code Map");
-          }}
-        />
-      ) : activeTab === "Test Design" ? (
-        <TestDesign toast={toast} />
-      ) : activeTab === "AI Generation" ? (
-        <AIGeneration toast={toast} />
-      ) : activeTab === "AI Chat" ? (
-        <AIChat toast={toast} />
-      ) : activeTab === "Code Map" ? (
-        <CodeMap
-          toast={toast}
-          focusTarget={codeMapFocus}
-          onFocusConsumed={() => setCodeMapFocus(null)}
-        />
-      ) : activeTab === "Test Injection" ? (
-        <div className="tb-host">
-          <div className="tb-switch">
-            <div className="tci-modeswitch">
-              <button
-                className={injectionPage === "hooks" ? "active" : ""}
-                onClick={() => setInjectionPage("hooks")}
-              >
-                Test Code
-              </button>
-              <button
-                className={injectionPage === "builds" ? "active" : ""}
-                onClick={() => setInjectionPage("builds")}
-              >
-                Test Builds
-              </button>
-            </div>
-          </div>
-          {injectionPage === "hooks" ? (
-            <TestCodeInjection toast={toast} canEdit={canEdit} />
-          ) : (
-            <TestBuilds toast={toast} canEdit={canEdit} />
+      {/* Every tab stays mounted once opened and is only hidden when you
+          leave it, so a build, a chat answer, the Code Map or a call tree keep
+          going and keep their state. They are remounted (fresh) only when
+          another project or another release is opened. */}
+      <div className="views" key={status.path ?? ""}>
+        {visited.has("Workspace") && (
+          <ViewSlot active={activeTab === "Workspace"}>
+            <Workspace
+              status={status}
+              active={activeTab === "Workspace"}
+              sync={sync}
+              onSync={() => setSyncOpen(true)}
+              onReloadStatus={reloadStatus}
+              toast={toast}
+              importOpen={importOpen}
+              importProfileOpen={importProfileOpen}
+              onCloseImport={() => setImportOpen(false)}
+              onCloseImportProfile={() => setImportProfileOpen(false)}
+              columnsOpen={columnsOpen}
+              onCloseColumns={() => setColumnsOpen(false)}
+              onShowInCodeMap={(fn) => {
+                setCodeMapFocus(fn);
+                setActiveTab("Code Map");
+              }}
+            />
+          </ViewSlot>
+        )}
+        <ReleaseViews key={`release-${status.active_release_id ?? status.active_release ?? ""}`}>
+          {visited.has("Test Design") && (
+            <ViewSlot active={activeTab === "Test Design"}>
+              <TestDesign toast={toast} />
+            </ViewSlot>
           )}
-        </div>
-      ) : activeTab === "Target Tests" ? (
-        <TargetTests toast={toast} canEdit={canEdit} />
-      ) : activeTab === "Change Log" ? (
-        <ChangeLog toast={toast} />
-      ) : (
-        <div className="center-msg">{activeTab} — coming in a later Phase 2 slice.</div>
-      )}
+          {visited.has("AI Generation") && (
+            <ViewSlot active={activeTab === "AI Generation"}>
+              <AIGeneration toast={toast} />
+            </ViewSlot>
+          )}
+          {visited.has("AI Chat") && (
+            <ViewSlot active={activeTab === "AI Chat"}>
+              <AIChat toast={toast} />
+            </ViewSlot>
+          )}
+          {visited.has("Code Map") && (
+            <ViewSlot active={activeTab === "Code Map"}>
+              <CodeMap
+                toast={toast}
+                focusTarget={codeMapFocus}
+                onFocusConsumed={() => setCodeMapFocus(null)}
+              />
+            </ViewSlot>
+          )}
+          {visited.has("Test Injection") && (
+            <ViewSlot active={activeTab === "Test Injection"}>
+              <div className="tb-host">
+                <div className="tb-switch">
+                  <div className="tci-modeswitch">
+                    <button
+                      className={injectionPage === "hooks" ? "active" : ""}
+                      onClick={() => setInjectionPage("hooks")}
+                    >
+                      Test Code
+                    </button>
+                    <button
+                      className={injectionPage === "builds" ? "active" : ""}
+                      onClick={() => setInjectionPage("builds")}
+                    >
+                      Test Builds
+                    </button>
+                  </div>
+                </div>
+                {/* Both pages stay mounted too: a build started from Test Code
+                    keeps its console when you look at Test Builds. */}
+                {visitedInjection.has("hooks") && (
+                  <ViewSlot active={injectionPage === "hooks"} nested>
+                    <TestCodeInjection toast={toast} canEdit={canEdit} />
+                  </ViewSlot>
+                )}
+                {visitedInjection.has("builds") && (
+                  <ViewSlot active={injectionPage === "builds"} nested>
+                    <TestBuilds toast={toast} canEdit={canEdit} />
+                  </ViewSlot>
+                )}
+              </div>
+            </ViewSlot>
+          )}
+          {visited.has("Target Tests") && (
+            <ViewSlot active={activeTab === "Target Tests"}>
+              <TargetTests toast={toast} canEdit={canEdit} />
+            </ViewSlot>
+          )}
+          {visited.has("Change Log") && (
+            <ViewSlot active={activeTab === "Change Log"}>
+              <ChangeLog toast={toast} />
+            </ViewSlot>
+          )}
+        </ReleaseViews>
+      </div>
 
       {sync?.state === "pulling" && (
         <div className="modal-overlay">
