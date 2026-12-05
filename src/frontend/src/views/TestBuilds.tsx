@@ -835,8 +835,9 @@ export function TestBuilds({
             ))}
           </select>
           <span className="tb-hint">
-            Builds without their own list use the project-wide list. Output files are kept
-            relative to the build output folder, source files to the source folder.
+            Builds without their own list use the project-wide list. Only these files are
+            saved from a build. Files in the build output folder are kept relative to it,
+            source files to the source folder, and other files by their full path.
           </span>
         </div>
         {artifacts.length === 0 && artifactScope != null && (

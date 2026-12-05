@@ -378,8 +378,45 @@ def test_preflight_lists_problems_per_build(fx):
     report = tb.preflight(fx.db, fx.store, [build_id])
     text = [p["problem"] for p in report["problems"] if p["build_name"] == "Watchdog"]
     assert any("build command" in t for t in text)
-    assert any("output folder" in t for t in text)
+    assert any("output folder" in t and "app.hex" in t for t in text)
     assert any(".o files" in t for t in text)
+
+
+def test_no_output_folder_is_needed_for_files_tracked_by_full_path(fx):
+    """Only the tracked files are saved: the output folder is just where tracked
+    files kept relative to it are found."""
+    fx.db.replace_tracked_artifacts(None, [
+        {"path": str(fx.output / "app.hex"), "role": "Flash"},
+        {"path": str(fx.output / "app.elf"), "role": "Symbols"}])
+    build_id = fx.test_build(output_dir="")
+    report = tb.preflight(fx.db, fx.store, [build_id], overridden_releases=(fx.r1,))
+    assert report["problems"] == []
+
+
+def test_no_output_folder_is_reported_for_relative_tracked_files(fx):
+    build_id = fx.test_build(output_dir="")
+    report = tb.preflight(fx.db, fx.store, [build_id], overridden_releases=(fx.r1,))
+    text = [p["problem"] for p in report["problems"] if p["build_name"] == "Watchdog"]
+    assert len(text) == 1
+    assert "build output folder" in text[0] and "app.hex" in text[0] and "app.elf" in text[0]
+
+
+def test_a_tracked_folder_outside_the_output_folder_keeps_its_layout(tmp_path):
+    folder = tmp_path / "images"
+    (folder / "a").mkdir(parents=True)
+    (folder / "b").mkdir()
+    (folder / "a" / "app.hex").write_text("1")
+    (folder / "b" / "app.hex").write_text("2")
+    files, missing = tb.expand_artifacts(
+        [{"path": str(folder), "is_folder": True, "include_patterns": "**/*",
+          "role": "Flash"}], "")
+    assert missing == []
+    assert sorted(f["rel_path"] for f in files) == ["images/a/app.hex", "images/b/app.hex"]
+    # Inside the output folder, paths stay relative to it.
+    files, _ = tb.expand_artifacts(
+        [{"path": "images", "is_folder": True, "include_patterns": "**/*",
+          "role": "Flash"}], str(tmp_path))
+    assert sorted(f["rel_path"] for f in files) == ["images/a/app.hex", "images/b/app.hex"]
 
 
 def test_preflight_passes_once_the_lock_is_overridden(fx):

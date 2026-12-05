@@ -265,10 +265,29 @@ def matches_patterns(rel_path: str, include: str, exclude: str) -> bool:
 
 
 def _rel_under(path: str, root: str) -> str:
-    rel = os.path.relpath(path, root) if root else os.path.basename(path)
+    try:
+        rel = os.path.relpath(path, root) if root else os.path.basename(path)
+    except ValueError:
+        # Windows: the path is on another drive than the root.
+        rel = os.path.basename(path)
     if rel.startswith(".."):
         rel = os.path.basename(path)
     return rel.replace(os.sep, "/")
+
+
+def _is_under(path: str, root: str) -> bool:
+    if not root:
+        return False
+    try:
+        return not os.path.relpath(path, root).startswith("..")
+    except ValueError:
+        return False
+
+
+def needs_root(artifact: dict) -> bool:
+    """Whether a tracked entry is stored relative to its folder (the build output
+    folder, or the source folder for Source files) rather than by its full path."""
+    return not os.path.isabs(artifact.get("path") or "")
 
 
 def expand_artifacts(artifacts: list, output_dir: str, source_dir: str = "") -> tuple:
@@ -293,13 +312,18 @@ def expand_artifacts(artifacts: list, output_dir: str, source_dir: str = "") -> 
         path = os.path.join(root, artifact["path"]) if root else artifact["path"]
         found = False
         if artifact.get("is_folder"):
+            # A folder outside the root (tracked by its full path) keeps its own
+            # name and layout, so two files of the same name don't collide.
+            under = _is_under(path, root)
+            top = os.path.basename(os.path.normpath(path))
             for folder, _dirs, names in os.walk(path):
                 for name in names:
                     full = os.path.join(folder, name)
                     within = _rel_under(full, path)
                     if matches_patterns(within, artifact.get("include_patterns", ""),
                                         artifact.get("exclude_patterns", "")):
-                        add(full, _rel_under(full, root), role)
+                        add(full, _rel_under(full, root) if under else f"{top}/{within}",
+                            role)
                         found = True
         elif os.path.isfile(path):
             add(path, _rel_under(path, root), role)
@@ -436,8 +460,6 @@ def preflight(db, store: BinaryStore, build_ids: list, overridden_releases: tupl
             problem(item, "No build folder is set. Set it in Preferences → Paths.")
         elif build["terminal"] != "wsl" and not os.path.isdir(build["build_cwd"]):
             problem(item, f"The build folder can't be found: {build['build_cwd']}")
-        if not build["output_dir"].strip():
-            problem(item, "No build output folder is set. Set it in Preferences → Paths.")
         if not (item["is_main"] or build["source_dir"].strip()):
             problem(item, "No source folder is set. Set it in Preferences → Paths.")
         if not build["clean_command"].strip():
@@ -449,6 +471,22 @@ def preflight(db, store: BinaryStore, build_ids: list, overridden_releases: tupl
                    else db.list_tracked_artifacts(None))
         if not tracked:
             problem(item, "No tracked artifacts are defined.")
+        # Only the tracked files are saved, so the build output folder is needed
+        # only to find tracked files kept relative to it. Files tracked by their
+        # full path are found without it.
+        for role_root, label in ((False, "build output folder"), (True, "source folder")):
+            folder = build["source_dir"] if role_root else build["output_dir"]
+            # A test build without a source folder is already reported above.
+            if folder.strip() or (role_root and not item["is_main"]):
+                continue
+            relative = [a["path"] for a in tracked
+                        if (a.get("role") == ROLE_SOURCE) == role_root and needs_root(a)
+                        and (item["is_main"] or a.get("role") != ROLE_OBJECTS)]
+            if relative:
+                shown = ", ".join(relative[:3]) + (", …" if len(relative) > 3 else "")
+                problem(item, f"These tracked files are kept relative to the {label}, "
+                              f"which isn't set: {shown}. Set it in Preferences → Paths, "
+                              "or track them by their full path.")
         if not item["is_main"]:
             provider = release_source_provider(db, release_id)
             hooks = db.list_injections(build["test_project_id"]) if build.get(
