@@ -1,6 +1,6 @@
 # v3.5.0-beta.3 — Tabs keep their work
 
-This beta fixes three problems found while using beta.2.
+This beta fixes problems found while using beta.2.
 
 ## 🗂️ Tabs keep their state
 - **Fixed: switching tabs reset the tab you left.** Each tab now stays open in the background once you've opened it. A build keeps running and its console keeps filling, the call tree and the Code Map stay where you left them, and an AI Chat answer keeps coming while you look at another tab.
@@ -10,6 +10,7 @@ This beta fixes three problems found while using beta.2.
 
 ## 🐞 Fixed
 - **Fixed: an empty command window opened on Windows when building.** Builds, from Test Code and from Test Builds, now run without a window, and their output still shows in the build console. **Terminal** still opens a window, because that's what it's for.
+- **Fixed: a call-tree Test column's mode couldn't be changed after it was added.** In **Columns**, each Test column now offers **All calls** or **Verified calls only**. Run the test again after changing it to update its results.
 - **Fixed: AI Chat stayed on "Loading the release's source…".** The file tree now shows as soon as the files are listed, without waiting for the list of functions, which takes longer on a large release. A release without source files says so instead of loading forever.
 
 # v3.5.0-beta.2 — Test Builds use the project's paths

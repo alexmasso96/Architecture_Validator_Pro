@@ -6416,6 +6416,16 @@ button.update-pill:hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.cc-testmode {
+  flex: none;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
 .cc-testform {
   flex-wrap: wrap;
   align-items: center;

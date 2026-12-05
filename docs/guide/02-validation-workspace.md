@@ -57,6 +57,8 @@ A **Call-tree Test** column checks, for every port, whether the function in a ch
 
 **Adding one.** In **Columns**, click **＋ Test column…**, pick the **Match column** to test and the **release**, then **Add** and **Apply**. You can add one per release and Match column, so with several Match columns you choose which one each test checks. Tick **verified calls only** to count only calls confirmed by the release's imported `.o` files.
 
+**Changing which calls count.** Each Test column in **Columns** has a choice of **All calls** or **Verified calls only**, so you can change it after adding the column. Click **Apply**, then run the test again: results already in the column keep the mode they were tested with until then. A test of a baselined release can't be run again, so its mode can't be changed.
+
 **Running it.** Tests run only when you start them: click **▶** in the column header (shown while the column's release is active). Build the release's Code Map first (one map serves every model of the release); without one the rows report *No Data*.
 
 **Main function.** The first time you run a test for a model, a pop-up asks for the model's **main function**: the function the module starts from, for example its cyclic `rlsAppl()`. Search the call tree and pick it, or take one of the suggestions (the functions that reach the most of the model's port functions). Add more than one if the module has several entries, such as an init function, the cyclic function and an interrupt. The choice is saved for the model and used in every release. It is asked again only when none of them is in the release's call tree (for example after a rename). Change it any time with **ƒ** in the column header. Every change is logged in the model history.

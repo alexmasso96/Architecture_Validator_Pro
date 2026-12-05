@@ -335,6 +335,37 @@ def test_create_run_and_report(client):
                for h in hist)
 
 
+def test_an_existing_columns_mode_can_be_changed(client):
+    """A column added with "verified calls only" by mistake can count all calls.
+    The Columns dialog sends only the new mode for an existing column."""
+    rid, mid = _setup(client)
+    assert _add_test_column(client, rid, strict=True).status_code == 200
+    assert client.get("/api/columns", headers=AUTH).json()["test_columns"][0]["strict"]
+
+    def set_mode(strict):
+        cols = client.get("/api/columns", headers=AUTH).json()["columns"]
+        for c in cols:
+            if c["name"] == "T1":
+                c["test_binding"] = {"strict": strict}
+        return client.put("/api/columns", json={"columns": cols, "renames": {}},
+                          headers=AUTH)
+
+    assert set_mode(False).status_code == 200
+    meta = client.get("/api/columns", headers=AUTH).json()["test_columns"][0]
+    assert meta["strict"] is False
+    assert meta["release_id"] == rid and meta["match_col"] == "Mapped Func (Match)"
+
+    body = _wait(client, client.post("/api/jobs/run_calltree_tests",
+                                     json={"col_name": "T1", "model_ids": [mid]},
+                                     headers=AUTH).json()["job_id"])
+    assert body["result"]["models"][0]["counts"] == {"Passed": 1, "Failed": 2}
+    cell = client.get(f"/api/models/{mid}/ports", headers=AUTH).json()["rows"][0]["cells"]["T1"]
+    assert cell["strict"] is False
+
+    assert set_mode(True).status_code == 200
+    assert client.get("/api/columns", headers=AUTH).json()["test_columns"][0]["strict"] is True
+
+
 def test_override_gated_and_survives_rerun(client):
     rid, mid = _setup(client)
     _add_test_column(client, rid)

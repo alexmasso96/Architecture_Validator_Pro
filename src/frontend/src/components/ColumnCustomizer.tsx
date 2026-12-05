@@ -23,6 +23,8 @@ interface Col {
   width: number;
   // Call-tree Test column created in this session (sent with Apply).
   testBinding?: TestBinding;
+  // An existing Test column whose mode was changed here (sent with Apply).
+  strict?: boolean;
 }
 interface Group {
   leader: Col;
@@ -288,6 +290,20 @@ export function ColumnCustomizer({
 
   const matchOptions = testMatchColumns(cols);
 
+  // Changes which calls a Test column counts: all calls, or only the calls the
+  // release's object files confirm. Applies to new and existing columns.
+  function setTestMode(id: string, strict: boolean) {
+    setCols((cs) =>
+      cs.map((c) =>
+        c.id !== id
+          ? c
+          : c.testBinding
+            ? { ...c, testBinding: { ...c.testBinding, strict } }
+            : { ...c, strict },
+      ),
+    );
+  }
+
   function addTestColumn() {
     if (testRelease === null || !testMatch) return;
     const rel = releases.find((r) => r.id === testRelease);
@@ -333,10 +349,23 @@ export function ColumnCustomizer({
           type: c.type,
           visible: c.visible,
           width: c.width,
-          ...(c.testBinding ? { test_binding: c.testBinding } : {}),
+          ...(c.testBinding
+            ? { test_binding: c.testBinding }
+            : c.strict !== undefined
+              ? { test_binding: { strict: c.strict } }
+              : {}),
         })),
         renames,
       });
+      const remodeled = cols.filter(
+        (c) => c.strict !== undefined && testMeta[c.id] && c.strict !== testMeta[c.id].strict,
+      );
+      if (remodeled.length) {
+        toast(
+          `Run ${remodeled.length === 1 ? `"${remodeled[0].name}"` : "those Test columns"} ` +
+            "again to update the results with the new mode.",
+        );
+      }
       onChanged();
       onClose();
     } catch (e) {
@@ -433,10 +462,36 @@ export function ColumnCustomizer({
                 "release_name" in b
                   ? (b as TestColumnMeta).release_name
                   : releases.find((r) => r.id === b.release_id)?.name ?? "?";
-              return `${relName} · ${b.match_col}${b.strict ? " · strict" : ""}`;
+              return `${relName} · ${b.match_col}`;
             })()}
           </span>
         )}
+        {c.type === TEST_COLUMN_TYPE && (c.testBinding || testMeta[c.id]) && (() => {
+          const meta = testMeta[c.id];
+          const strict = c.testBinding?.strict ?? c.strict ?? meta?.strict ?? false;
+          // A baselined release can't be tested again, so its results would no
+          // longer match the mode shown.
+          const frozen = !c.testBinding && !!meta?.is_baselined;
+          return (
+            <select
+              className="cc-testmode"
+              value={strict ? "verified" : "all"}
+              disabled={!canEdit || frozen}
+              draggable={false}
+              onDragStart={stopDrag}
+              title={
+                frozen
+                  ? "The release is baselined, so this test can't be run again."
+                  : "Which calls count. Verified calls only: only calls confirmed by the " +
+                    "release's imported .o files. Run the test again after changing it."
+              }
+              onChange={(e) => setTestMode(c.id, e.target.value === "verified")}
+            >
+              <option value="all">All calls</option>
+              <option value="verified">Verified calls only</option>
+            </select>
+          );
+        })()}
         {isLocked && <span className="cc-lock" title="Locked — reviewed data">🔒</span>}
         {isLeader && g && !isTcid && (
           <span className="cc-actions">
