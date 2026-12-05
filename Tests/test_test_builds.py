@@ -61,8 +61,9 @@ class Fixture:
                              work_dir=str(self.tmp / "work"), now=now,
                              command_runner=runner, **kw)
 
-    def run(self, build_ids, runner, **kw):
-        items = tb.plan_run(self.db, build_ids)
+    def run(self, build_ids, runner, main=False, **kw):
+        items = tb.plan_run(self.db, build_ids,
+                            main_releases=[self.r1] if main else ())
         run_id = tb.start_run(self.db, "alex", items)
         return run_id, tb.execute_run(self.context(runner, **kw), run_id)
 
@@ -215,7 +216,7 @@ def test_hooks_never_reach_the_next_build(fx):
 def test_run_builds_main_first_and_leaves_the_source_as_it_was(fx):
     build_id = fx.test_build()
     seen = []
-    run_id, result = fx.run([build_id], fake_build(fx, seen=seen))
+    run_id, result = fx.run([build_id], fake_build(fx, seen=seen), main=True)
     run = fx.db.get_build_run(run_id)
     assert [i["build_name"] for i in run["items"]] == ["Main", "Watchdog"]
     assert [i["status"] for i in run["items"]] == ["passed", "passed"]
@@ -227,11 +228,42 @@ def test_run_builds_main_first_and_leaves_the_source_as_it_was(fx):
     assert not (fx.tmp / "work").exists()
 
 
-def test_existing_main_capture_is_not_rebuilt(fx):
+def test_main_is_built_only_when_asked_for(fx):
+    """A run of test builds doesn't build Main: it takes as long as any build.
+    Not even when its last capture was incomplete, which rebuilt it every run."""
     build_id = fx.test_build()
-    fx.run([build_id], fake_build(fx))
     run_id, _ = fx.run([build_id], fake_build(fx))
     assert [i["build_name"] for i in fx.db.get_build_run(run_id)["items"]] == ["Watchdog"]
+    run_id, _ = fx.run([build_id], fake_build(fx, make_elf=False), main=True)
+    assert fx.db.get_main_build(fx.r1)["capture_status"] == "incomplete"
+    run_id, _ = fx.run([build_id], fake_build(fx))
+    assert [i["build_name"] for i in fx.db.get_build_run(run_id)["items"]] == ["Watchdog"]
+    # Asked for, it's built again even with a complete capture.
+    fx.run([], fake_build(fx), main=True)
+    run_id, _ = fx.run([build_id], fake_build(fx), main=True)
+    assert [i["build_name"] for i in fx.db.get_build_run(run_id)["items"]] == [
+        "Main", "Watchdog"]
+
+
+def test_main_alone_can_be_built(fx):
+    for key, value in (("inject_build_command", "make"), ("inject_build_cwd", str(fx.source)),
+                       ("inject_clean_command", "make clean"),
+                       ("inject_output_path", str(fx.output))):
+        fx.db.set_meta(key, value)
+    run_id, _ = fx.run([], fake_build(fx), main=True)
+    assert [(i["build_name"], i["status"]) for i in fx.db.get_build_run(run_id)["items"]] \
+        == [("Main", "passed")]
+
+
+def test_the_run_shows_each_command_it_runs(fx):
+    build_id = fx.test_build(build_command="make watchdog")
+    lines = []
+    items = tb.plan_run(fx.db, [build_id])
+    run_id = tb.start_run(fx.db, "alex", items)
+    tb.execute_run(fx.context(fake_build(fx), on_line=lambda item, line: lines.append(line)),
+                   run_id)
+    assert any(line.startswith("$ make watchdog") for line in lines)
+    assert any(line.startswith("$ make clean") for line in lines)
 
 
 def test_failed_build_does_not_stop_the_run(fx):
@@ -247,22 +279,25 @@ def test_failed_build_does_not_stop_the_run(fx):
     assert (fx.source / "main.c").read_text() == SOURCE
 
 
-def test_failed_main_skips_that_releases_builds(fx):
+def test_a_failed_main_doesnt_stop_the_test_builds(fx):
     build_id = fx.test_build()
+    base = fake_build(fx)
 
-    def always_fails(argv, cwd, terminal, on_line, stop):
-        return 0 if argv[-1] == "make clean" else 1
-    run_id, _ = fx.run([build_id], always_fails)
+    def main_fails(argv, cwd, terminal, on_line, stop):
+        if argv[-1] == "make" and "while" not in (fx.source / "main.c").read_text():
+            return 1
+        return base(argv, cwd, terminal, on_line, stop)
+    run_id, _ = fx.run([build_id], main_fails, main=True)
     statuses = {i["build_name"]: i["status"] for i in fx.db.get_build_run(run_id)["items"]}
-    assert statuses == {"Main": "failed", "Watchdog": "skipped"}
+    assert statuses == {"Main": "failed", "Watchdog": "passed"}
 
 
 def test_missing_tracked_file_marks_the_item_incomplete(fx):
     build_id = fx.test_build()
     run_id, _ = fx.run([build_id], fake_build(fx, make_elf=False))
     item = fx.db.get_build_run(run_id)["items"][-1]
-    assert item["status"] == "skipped"  # Main was incomplete too
-    assert fx.db.get_main_build(fx.r1)["capture_status"] == "incomplete"
+    assert item["status"] == "incomplete"
+    assert "app.elf" in item["message"]
 
 
 def test_build_log_is_saved(fx):
@@ -304,7 +339,7 @@ def test_cancel_stops_the_run_and_restores_the_source(fx):
             cancel.set()
             return -15
         return base(argv, cwd, terminal, on_line, stop)
-    run_id, result = fx.run([first, second], cancels_during_one, cancel=cancel)
+    run_id, result = fx.run([first, second], cancels_during_one, main=True, cancel=cancel)
     run = fx.db.get_build_run(run_id)
     assert run["status"] == "cancelled"
     assert {i["build_name"]: i["status"] for i in run["items"]} == {
@@ -318,7 +353,7 @@ def test_interrupted_run_resumes_from_the_first_open_build(fx):
     fx.db.create_test_build(fx.r1, "Main", is_main=True, build_command="make",
                             build_cwd=str(fx.source), source_dir=str(fx.source),
                             output_dir=str(fx.output))
-    items = tb.plan_run(fx.db, [first, second])
+    items = tb.plan_run(fx.db, [first, second], main_releases=[fx.r1])
     run_id = tb.start_run(fx.db, "alex", items)
 
     class Killed(BaseException):
@@ -421,9 +456,19 @@ def test_a_tracked_folder_outside_the_output_folder_keeps_its_layout(tmp_path):
 
 def test_preflight_passes_once_the_lock_is_overridden(fx):
     build_id = fx.test_build()
-    report = tb.preflight(fx.db, fx.store, [build_id], overridden_releases=(fx.r1,))
+    report = tb.preflight(fx.db, fx.store, [build_id], overridden_releases=(fx.r1,),
+                          main_releases=[fx.r1])
     assert report["problems"] == []
     assert [i["build_name"] for i in report["items"]] == ["Main", "Watchdog"]
+
+
+def test_preflight_warns_when_there_is_no_main_to_switch_back_to(fx):
+    build_id = fx.test_build()
+    report = tb.preflight(fx.db, fx.store, [build_id], overridden_releases=(fx.r1,))
+    assert report["problems"] == []
+    assert [i["build_name"] for i in report["items"]] == ["Watchdog"]
+    assert any(w["build_name"] == "Main" and "switch back" in w["warning"]
+               for w in report["warnings"])
 
 
 def test_preflight_shows_hooks_that_dont_resolve_on_a_release(fx):
@@ -514,7 +559,7 @@ def test_a_changed_makefile_is_built_with_and_put_back(fx):
         seen.append((fx.source / "Makefile").read_text())
         return fake_build(fx)(argv, cwd, terminal, on_line, stop)
 
-    run_id, _ = fx.run([build_id], runner)
+    run_id, _ = fx.run([build_id], runner, main=True)
     items = {i["build_name"]: i for i in fx.db.get_build_run(run_id)["items"]}
     assert items["NoOpt"]["status"] == "passed" and items["NoOpt"]["conflicts"] == []
     assert "CFLAGS = -O0\n" in seen and seen[0] == "CFLAGS = -O2\n"     # Main is clean
@@ -568,7 +613,7 @@ def test_a_build_with_no_settings_of_its_own_runs_with_the_projects(fx):
 
     assert tb.preflight(fx.db, fx.store, [build_id], overridden_releases=(fx.r1,))[
         "problems"] == []
-    run_id, _ = fx.run([build_id], recording)
+    run_id, _ = fx.run([build_id], recording, main=True)
     assert [i["status"] for i in fx.db.get_build_run(run_id)["items"]] == ["passed", "passed"]
     assert set(cwds) == {(str(fx.source), "bash")}
     # Main wasn't given a copy of the settings, so it follows later changes too.

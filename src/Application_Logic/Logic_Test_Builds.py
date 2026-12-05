@@ -371,21 +371,27 @@ def capture_build(db, store: BinaryStore, build: dict, captured_at: str,
 # ----------------------------------------------------------------------
 # Pre-flight
 # ----------------------------------------------------------------------
-def plan_run(db, build_ids: list, release_names: Optional[dict] = None) -> list:
-    """Orders a run: each release's missing Main capture, then its test builds.
+def plan_run(db, build_ids: list, release_names: Optional[dict] = None,
+             main_releases=()) -> list:
+    """Orders a run: each release's Main when it was asked for, then its test builds.
 
-    A Main capture that already exists isn't rebuilt. A new Main row takes its
-    build settings from the release's first test build.
+    Main is built only for the releases in ``main_releases`` (or when its own row
+    is in ``build_ids``): a run of test builds doesn't need a new clean build, and
+    Main takes as long to build as any other. A new Main row takes its build
+    settings from the release's first test build.
     """
     builds = [b for b in (db.get_test_build(i) for i in build_ids) if b is not None]
     releases: dict = {}
     for b in builds:
         releases.setdefault(b["release_id"], []).append(b)
+    for release_id in main_releases or ():
+        releases.setdefault(int(release_id), [])
+    wanted_mains = {int(r) for r in (main_releases or ())}
     items = []
     for release_id, members in releases.items():
         tests = [b for b in members if not b["is_main"]]
-        main = db.get_main_build(release_id)
-        if main is None or main["capture_status"] != CAPTURE_COMPLETE:
+        if release_id in wanted_mains or any(b["is_main"] for b in members):
+            main = db.get_main_build(release_id)
             items.append({"test_build_id": main["id"] if main else None,
                           "build_name": "Main", "release_id": release_id,
                           "is_main": True,
@@ -421,7 +427,7 @@ def ensure_main_build(db, release_id: int, template: Optional[dict]) -> dict:
 
 
 def preflight(db, store: BinaryStore, build_ids: list, overridden_releases: tuple = (),
-              release_names: Optional[dict] = None) -> dict:
+              release_names: Optional[dict] = None, main_releases=()) -> dict:
     """Checks everything that can be known before a run starts.
 
     Returns ``problems`` per build name and release, ``warnings`` that don't stop
@@ -429,7 +435,7 @@ def preflight(db, store: BinaryStore, build_ids: list, overridden_releases: tupl
     and start the rest.
     """
     names = release_names or {}
-    items = plan_run(db, build_ids)
+    items = plan_run(db, build_ids, main_releases=main_releases)
     problems, warnings = [], []
     reachable = store.is_reachable()
     needed = 0
@@ -462,6 +468,16 @@ def preflight(db, store: BinaryStore, build_ids: list, overridden_releases: tupl
             problem(item, f"The build folder can't be found: {build['build_cwd']}")
         if not (item["is_main"] or build["source_dir"].strip()):
             problem(item, "No source folder is set. Set it in Preferences → Paths.")
+        if not item["is_main"] and not any(
+                i["is_main"] and i["release_id"] == release_id for i in items):
+            main = db.get_main_build(release_id)
+            if (main is None or main["capture_status"] != CAPTURE_COMPLETE) and not any(
+                    w.get("no_main") == release_id for w in warnings):
+                warnings.append({"build_name": "Main", "no_main": release_id,
+                                 "warning": "There's no complete clean capture of "
+                                            f"{names.get(release_id) or 'this release'} "
+                                            "to switch back to. Tick Main to build it "
+                                            "too, or use Capture from folder."})
         if not build["clean_command"].strip():
             warnings.append({"build_name": item["build_name"],
                              "warning": "No clean command is set, so stale objects "
@@ -746,8 +762,7 @@ def _run_step(ctx: RunContext, item: dict, build: dict, command: str,
     return ctx.command_runner(argv, build["build_cwd"], build["terminal"], on_line, ctx.cancel)
 
 
-def _build_one(ctx: RunContext, item: dict, snapshot: SourceSnapshot,
-               failed_mains: set) -> None:
+def _build_one(ctx: RunContext, item: dict, snapshot: SourceSnapshot) -> None:
     db = ctx.db
     build = db.get_test_build(item["test_build_id"])
     if build is None:
@@ -755,19 +770,14 @@ def _build_one(ctx: RunContext, item: dict, snapshot: SourceSnapshot,
                                  message="This build was deleted.", ended_at=ctx.now())
         return
     build = effective_build(db, build)
-    if not build["is_main"] and build["release_id"] in failed_mains:
-        db.update_build_run_item(
-            item["id"], status=ITEM_SKIPPED, ended_at=ctx.now(),
-            message="Main failed, so there would be nothing clean to switch back to.")
-        return
+    # A failed Main doesn't stop the release's test builds: each is judged on
+    # its own build, and Main can be built again on its own.
 
     db.update_build_run_item(item["id"], status=ITEM_RUNNING, started_at=ctx.now())
     conflicts: list = []
     log: list = []
 
     def finish(status: str, message: str = "", returncode=None) -> None:
-        if build["is_main"] and status != ITEM_PASSED:
-            failed_mains.add(build["release_id"])
         db.update_build_run_item(
             item["id"], status=status, message=message, returncode=returncode,
             conflicts=json.dumps(conflicts), log="\n".join(log).encode("utf-8"),
@@ -786,11 +796,17 @@ def _build_one(ctx: RunContext, item: dict, snapshot: SourceSnapshot,
         snapshot.apply(build["source_dir"], files)
 
     returncode = 0
+    def announce(command: str) -> None:
+        # In the live console too, so it shows which command each build runs.
+        line = f"$ {command}   (in {build['build_cwd'] or 'the app folder'})"
+        log.append(line)
+        ctx.on_line(item, line)
+
     if build["clean_command"].strip():
-        log.append(f"$ {build['clean_command']}")
+        announce(build["clean_command"])
         returncode = _run_step(ctx, item, build, build["clean_command"], log)
     if returncode == 0 and not ctx.cancel.is_set():
-        log.append(f"$ {build['build_command']}")
+        announce(build["build_command"])
         returncode = _run_step(ctx, item, build, build["build_command"], log)
 
     if ctx.cancel.is_set():
@@ -829,12 +845,6 @@ def execute_run(ctx: RunContext, run_id: int) -> dict:
     for item in run["items"]:
         if item["status"] == ITEM_RUNNING:
             db.update_build_run_item(item["id"], status=ITEM_PENDING)
-    # A resumed run must still skip builds whose Main didn't finish.
-    failed_mains = {
-        item["release_id"] for item in run["items"]
-        if item["status"] in (ITEM_FAILED, ITEM_INCOMPLETE, ITEM_SKIPPED, ITEM_CANCELLED)
-        and item["build_name"] == "Main"
-    }
     items = [i for i in db.get_build_run(run_id)["items"] if i["status"] == ITEM_PENDING]
     total = len(items) or 1
     for done, item in enumerate(items):
@@ -848,7 +858,7 @@ def execute_run(ctx: RunContext, run_id: int) -> dict:
         ctx.progress(f"Building {item['build_name']} ({done + 1} of {len(items)})",
                      100.0 * done / total)
         try:
-            _build_one(ctx, item, snapshot, failed_mains)
+            _build_one(ctx, item, snapshot)
         finally:
             snapshot.restore()
     if ctx.lock_lost():

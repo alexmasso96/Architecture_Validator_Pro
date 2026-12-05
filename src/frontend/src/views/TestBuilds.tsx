@@ -132,6 +132,9 @@ export function TestBuilds({
   const [error, setError] = useState<string | null>(null);
 
   const [checked, setChecked] = useState<Set<number>>(new Set());
+  // Releases whose Main is built in the next run. Main is built only when
+  // ticked: it takes as long as any build, and test builds don't need it.
+  const [mainChecked, setMainChecked] = useState<Set<number>>(new Set());
   const [editing, setEditing] = useState<number | null>(null);
   const [draft, setDraft] = useState<Partial<TestBuild>>({});
   const [artifactScope, setArtifactScopeState] = useState<number | null>(shownArtifactScope);
@@ -154,6 +157,25 @@ export function TestBuilds({
   const logRef = useRef<HTMLPreElement>(null);
 
   const running = runJob?.status === "running" || runJob?.status === "queued";
+
+  // Console lines are added a few times a second, not one render per line: a
+  // build prints thousands, and a window that was minimized or locked receives
+  // its backlog all at once when it comes back.
+  const pendingLines = useRef<string[]>([]);
+  const flushTimer = useRef<number | null>(null);
+  const queueLine = useCallback((line: string) => {
+    pendingLines.current.push(line);
+    if (flushTimer.current != null) return;
+    flushTimer.current = window.setTimeout(() => {
+      flushTimer.current = null;
+      const lines = pendingLines.current;
+      pendingLines.current = [];
+      setLogLines((prev) => prev.concat(lines).slice(-MAX_LOG_LINES));
+    }, 200);
+  }, []);
+  useEffect(() => () => {
+    if (flushTimer.current != null) window.clearTimeout(flushTimer.current);
+  }, []);
 
   const reload = useCallback(async () => {
     try {
@@ -226,9 +248,7 @@ export function TestBuilds({
         } else if (e.event === "build") {
           const d = e.data as { build_name?: string; line?: string; build_id?: string };
           if (d.line !== undefined && String(d.build_id ?? "").startsWith("run-")) {
-            setLogLines((prev) =>
-              [...prev, `[${d.build_name}] ${d.line}`].slice(-MAX_LOG_LINES),
-            );
+            queueLine(`[${d.build_name}] ${d.line}`);
           }
         } else if (e.event === "job") {
           const job = e.data as unknown as JobPayload;
@@ -263,7 +283,7 @@ export function TestBuilds({
           }
         }
       },
-      [reload, switchJob, toast, confirm],
+      [reload, switchJob, toast, confirm, queueLine],
     ),
   );
 
@@ -276,22 +296,68 @@ export function TestBuilds({
     }
   }
 
-  function startEdit(build: TestBuild) {
+  // A build's settings save as you type, like the build console. With a Save
+  // button, a command typed into a build was lost when you left without
+  // pressing it, and the run used the project's command instead.
+  const savedDraft = useRef("");
+  const draftOf = (d: Partial<TestBuild>) => ({
+    ...(d.name?.trim() ? { name: d.name.trim() } : {}),
+    ...Object.fromEntries(SETTING_FIELDS.map((f) => [f, d[f] ?? ""])),
+  });
+  const [draftState, setDraftState] = useState<"saved" | "pending" | "saving" | "error">("saved");
+
+  const persistDraft = useCallback(
+    async (id: number, body: Record<string, unknown>) => {
+      const json = JSON.stringify(body);
+      if (json === savedDraft.current) return;
+      setDraftState("saving");
+      try {
+        await api.patch(`/test-builds/${id}`, body);
+        savedDraft.current = json;
+        setDraftState("saved");
+      } catch (e) {
+        setDraftState("error");
+        toast((e as ApiError).detail ?? (e as Error).message);
+      }
+    },
+    [toast],
+  );
+
+  // The latest draft, for saving it at once when another build is opened or a
+  // run is started.
+  const latestDraft = useRef<{ id: number; body: Record<string, unknown> } | null>(null);
+  const flushDraft = useCallback(async () => {
+    const d = latestDraft.current;
+    if (d && canEdit) await persistDraft(d.id, d.body);
+  }, [persistDraft, canEdit]);
+
+  useEffect(() => {
+    if (editing == null || !canEdit) return;
+    const body = draftOf(draft);
+    latestDraft.current = { id: editing, body };
+    if (JSON.stringify(body) === savedDraft.current) return;
+    setDraftState("pending");
+    const timer = window.setTimeout(() => persistDraft(editing, body), 600);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, editing, canEdit, persistDraft]);
+
+  // Leaving the page saves what was typed.
+  const flushDraftRef = useRef(flushDraft);
+  flushDraftRef.current = flushDraft;
+  useEffect(() => () => {
+    flushDraftRef.current();
+  }, []);
+
+  async function startEdit(build: TestBuild) {
     // The tracked-files list stays where it is: switching it here quietly showed
     // another list, and entries added to it seemed lost after leaving the page.
+    await flushDraft();
+    savedDraft.current = JSON.stringify(draftOf(build));
+    latestDraft.current = null;
+    setDraftState("saved");
     setEditing(build.id);
     setDraft(build);
-  }
-
-  async function saveDraft() {
-    if (editing == null) return;
-    await act(async () => {
-      await api.patch(`/test-builds/${editing}`, {
-        name: draft.name,
-        ...Object.fromEntries(SETTING_FIELDS.map((f) => [f, draft[f] ?? ""])),
-      });
-      toast("Saved.");
-    });
   }
 
   async function createBuild() {
@@ -336,9 +402,11 @@ export function TestBuilds({
   }
 
   async function openPreflight() {
+    await flushDraft();
     await act(async () => {
       const r = await api.post<PreflightReport>("/test-builds/preflight", {
         build_ids: [...checked],
+        main_releases: [...mainChecked],
       });
       setReport(r);
       setDropped(new Set());
@@ -349,15 +417,16 @@ export function TestBuilds({
 
   const lockReleases = (report?.locks ?? []).filter((l) => !l.ok).map((l) => l.release_id);
 
-  async function refreshPreflight(continuing: boolean, drop: Set<number>) {
+  async function refreshPreflight(continuing: boolean, drop: Set<number>, mains = mainChecked) {
     const ids = [...checked].filter((id) => !drop.has(id));
-    if (ids.length === 0) {
+    if (ids.length === 0 && mains.size === 0) {
       setReport(null);
       return;
     }
     setReport(
       await api.post<PreflightReport>("/test-builds/preflight", {
         build_ids: ids,
+        main_releases: [...mains],
         continue_anyway: continuing ? lockReleases : [],
       }),
     );
@@ -370,6 +439,7 @@ export function TestBuilds({
     await act(() =>
       api.post("/jobs/test_build_run", {
         build_ids: ids,
+        main_releases: [...mainChecked],
         continue_anyway: continueAnyway ? lockReleases : [],
         continue_reason: reason,
       }),
@@ -605,7 +675,22 @@ export function TestBuilds({
           </thead>
           <tbody>
             <tr>
-              <td />
+              <td>
+                {releaseId != null && (
+                  <input
+                    type="checkbox"
+                    aria-label="Build Main in the run"
+                    title="Build Main, the clean build with no test code, in the run too. Only needed to have a clean build to switch back to."
+                    checked={mainChecked.has(releaseId)}
+                    onChange={(e) => {
+                      const next = new Set(mainChecked);
+                      if (e.target.checked) next.add(releaseId);
+                      else next.delete(releaseId);
+                      setMainChecked(next);
+                    }}
+                  />
+                )}
+              </td>
               <td>Main</td>
               <td>{statusLabel(main?.capture_status ?? "none")}</td>
               <td>{main?.files ?? 0}</td>
@@ -702,7 +787,7 @@ export function TestBuilds({
           ) : (
             <button
               className="tci-mini-btn"
-              disabled={!canEdit || checked.size === 0}
+              disabled={!canEdit || (checked.size === 0 && mainChecked.size === 0)}
               onClick={openPreflight}
             >
               Check and run…
@@ -716,7 +801,8 @@ export function TestBuilds({
           <div className="tci-panel-head">{editingBuild.name} settings</div>
           <div className="tb-hint">
             Empty fields use the project&apos;s settings from Preferences → Paths, and follow
-            them when they change. Fill a field only where this build differs.
+            them when they change. Fill a field only where this build differs. Changes are
+            saved as you type.
           </div>
           <div className="tb-form">
             {!editingBuild.is_main && (
@@ -803,9 +889,15 @@ export function TestBuilds({
             ))}
           </div>
           <div className="tb-row">
-            <button className="tci-mini-btn" disabled={!canEdit} onClick={saveDraft}>
-              Save settings
-            </button>
+            <span className="tb-hint" aria-live="polite">
+              {!canEdit
+                ? ""
+                : draftState === "saving" || draftState === "pending"
+                  ? "Saving…"
+                  : draftState === "error"
+                    ? "Not saved"
+                    : "Saved"}
+            </span>
             <button
               className="tci-mini-btn"
               disabled={!canEdit || !SETTING_FIELDS.some((f) => draft[f])}
@@ -1053,6 +1145,19 @@ export function TestBuilds({
                     {p.build_name ? `${p.build_name}: ` : ""}
                     {p.problem}
                   </span>
+                  {p.build_name === "Main" && p.release_id != null && mainChecked.has(p.release_id) && (
+                    <button
+                      className="tci-mini-btn"
+                      onClick={() => {
+                        const next = new Set(mainChecked);
+                        next.delete(p.release_id as number);
+                        setMainChecked(next);
+                        refreshPreflight(continueAnyway, dropped, next);
+                      }}
+                    >
+                      Don&apos;t build Main
+                    </button>
+                  )}
                   {p.test_build_id != null && checked.has(p.test_build_id) && (
                     <button
                       className="tci-mini-btn"

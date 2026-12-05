@@ -8,6 +8,13 @@ This beta fixes problems found while using beta.2.
 - **The tabs start afresh when you open another release or project,** so they never show the previous release's data.
 - **Import, Profile and Columns** now switch to the Workspace, where their dialogs open.
 
+## 🏗️ Test Builds: long runs
+- **Main is built only when you tick it.** It used to be built in every run whose Main capture wasn't complete, such as when one tracked file was missing, which added hours to a run. Tick **Main** in the builds table to build it too, or use **Capture from folder…**. The check before a run reminds you when there's no clean build to switch back to.
+- **A failed Main no longer skips the release's test builds.**
+- **Fixed: a build's own command seemed to be ignored.** A build's settings are now saved as you type. Before, they were only kept after **Save settings**, so a command typed into a build was lost when you left without pressing it, and the run used the project's command. The run console now shows each command it runs, and in which folder.
+- **Fixed: a long run could stall with the screen locked.** On Windows the app now also asks to keep running while the screen is locked or off, which laptops with Modern Standby need, so a run of several 2-hour builds can go on overnight. It can't prevent a sleep you ask for, such as closing the lid.
+- **The consoles stay responsive after the window was minimized.** Output is added a few times a second instead of line by line, and a window that wasn't reading skips lines instead of building up hours of them. Each build's whole log is still saved. Test Code's console no longer shows the output of Test Builds runs.
+
 ## 🐞 Fixed
 - **Fixed: an empty command window opened on Windows when building.** Builds, from Test Code and from Test Builds, now run without a window, and their output still shows in the build console. **Terminal** still opens a window, because that's what it's for.
 - **Fixed: a call-tree Test column's mode couldn't be changed after it was added.** In **Columns**, each Test column now offers **All calls** or **Verified calls only**. Run the test again after changing it to update its results.

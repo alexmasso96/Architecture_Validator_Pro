@@ -391,6 +391,9 @@ function confidenceBadge(c: number): { text: string; cls: string } {
   return { text: "conflict", cls: "err" };
 }
 
+// The build console keeps this many lines; the rest scroll away.
+const MAX_CONSOLE_LINES = 5000;
+
 export function TestCodeInjection({
   toast,
   canEdit,
@@ -798,6 +801,25 @@ export function TestCodeInjection({
   }, [reveal, docKey, mode, preview, editorValue, editorReady]);
 
   // -- SSE: build logs -----------------------------------------------------
+  // Lines are added a few times a second and only the last MAX_CONSOLE_LINES
+  // are kept: a long build prints thousands, and a window that was minimized
+  // receives them all at once when it comes back.
+  const pendingLog = useRef<string[]>([]);
+  const logTimer = useRef<number | null>(null);
+  const queueLog = useCallback((line: string) => {
+    pendingLog.current.push(line);
+    if (logTimer.current != null) return;
+    logTimer.current = window.setTimeout(() => {
+      logTimer.current = null;
+      const lines = pendingLog.current;
+      pendingLog.current = [];
+      setBuildLogs((p) => p.concat(lines).slice(-MAX_CONSOLE_LINES));
+    }, 200);
+  }, []);
+  useEffect(() => () => {
+    if (logTimer.current != null) window.clearTimeout(logTimer.current);
+  }, []);
+
   useSSE(
     useCallback((e) => {
       const d = e.data as Record<string, unknown>;
@@ -806,18 +828,20 @@ export function TestCodeInjection({
         return;
       }
       if (e.event !== "build") return;
+      // Test Builds runs have their own console on the Test Builds page.
+      if (String(d.build_id ?? "").startsWith("run-")) return;
       const kind = d.event as string;
       if (kind === "start") {
         setBuilding(true);
         setConsoleOpen(true);
-        setBuildLogs((p) => [...p, `$ ${(d.argv as string[])?.join(" ") ?? ""}`]);
+        queueLog(`$ ${(d.argv as string[])?.join(" ") ?? ""}`);
       } else if (kind === "log" || kind === "error") {
-        setBuildLogs((p) => [...p, String(d.line ?? "")]);
+        queueLog(String(d.line ?? ""));
       } else if (kind === "done") {
         setBuilding(false);
-        setBuildLogs((p) => [...p, `— build exited (code ${d.returncode}) —`]);
+        queueLog(`— build exited (code ${d.returncode}) —`);
       }
-    }, [loadSource]),
+    }, [loadSource, queueLog]),
     true,
   );
 

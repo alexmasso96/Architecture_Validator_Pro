@@ -16,6 +16,20 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
+# Console lines waiting for one UI before more are dropped. A minimized or
+# locked window may not read its stream for hours while a build prints; its
+# backlog would otherwise grow without end and take minutes to replay. Only
+# console lines are dropped: the build saves its whole log, and every other
+# event (job states, db-changed) is always delivered.
+MAX_PENDING_CONSOLE_LINES = 5000
+
+
+def _is_console_line(event: dict) -> bool:
+    data = event.get("data")
+    return (event.get("type") == "build" and isinstance(data, dict)
+            and data.get("event") == "log")
+
+
 class EventBus:
     def __init__(self) -> None:
         self._subscribers: set[asyncio.Queue] = set()
@@ -50,7 +64,10 @@ class EventBus:
             pass
 
     def _fanout(self, event: dict) -> None:
+        console = _is_console_line(event)
         for q in list(self._subscribers):
+            if console and q.qsize() >= MAX_PENDING_CONSOLE_LINES:
+                continue
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:  # pragma: no cover - unbounded queues

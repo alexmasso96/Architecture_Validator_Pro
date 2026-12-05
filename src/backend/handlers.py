@@ -808,11 +808,12 @@ def _start_build_run(state: AppState, wdb, store, params: dict) -> int:
     from Application_Logic.Logic_File_Locking import FileLockManager
 
     build_ids = params.get("build_ids") or []
-    if not build_ids:
-        raise ProjectError("Choose at least one test build.")
+    main_releases = [int(r) for r in params.get("main_releases") or []]
+    if not build_ids and not main_releases:
+        raise ProjectError("Choose at least one build.")
     overridden = tuple(params.get("continue_anyway") or ())
     names = {r.id: r.name for r in state.require_releases().releases}
-    report = tb.preflight(wdb, store, build_ids, overridden, names)
+    report = tb.preflight(wdb, store, build_ids, overridden, names, main_releases)
     if report["problems"]:
         raise ProjectError("Pre-flight found problems: " + "; ".join(
             p["problem"] for p in report["problems"]))
@@ -821,7 +822,7 @@ def _start_build_run(state: AppState, wdb, store, params: dict) -> int:
         if not lock["ok"]:
             wdb.add_clean_lock_override(lock["release_id"], lock["missing"],
                                         params.get("continue_reason", ""), user)
-    return tb.start_run(wdb, user, tb.plan_run(wdb, build_ids))
+    return tb.start_run(wdb, user, tb.plan_run(wdb, build_ids, main_releases=main_releases))
 
 
 # ----------------------------------------------------------------------

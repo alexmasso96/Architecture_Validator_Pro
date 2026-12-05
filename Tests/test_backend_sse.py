@@ -90,3 +90,19 @@ def test_sse_rejects_bad_token(server):
             return r.status_code
 
     assert asyncio.run(run()) == 401
+
+
+def test_a_ui_that_stops_reading_drops_console_lines_not_other_events():
+    """A minimized or locked window may not read its stream for hours while a
+    build prints. Its backlog of console lines is capped; other events stay."""
+    from backend import events as ev
+
+    bus = ev.EventBus()
+    q = bus.subscribe()
+    for i in range(ev.MAX_PENDING_CONSOLE_LINES + 50):
+        bus._fanout({"type": "build", "data": {"event": "log", "line": str(i)}})
+    bus._fanout({"type": "job", "data": {"status": "done"}})
+    bus._fanout({"type": "build", "data": {"event": "done", "returncode": 0}})
+    assert q.qsize() == ev.MAX_PENDING_CONSOLE_LINES + 2
+    items = [q.get_nowait() for _ in range(q.qsize())]
+    assert items[-2]["type"] == "job" and items[-1]["data"]["event"] == "done"

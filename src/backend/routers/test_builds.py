@@ -228,8 +228,9 @@ def clean_lock(release_id: Optional[int] = None,
 
 
 class PreflightBody(BaseModel):
-    build_ids: list[int]
+    build_ids: list[int] = []
     continue_anyway: list[int] = []        # release ids
+    main_releases: list[int] = []          # releases whose Main is built too
 
 
 @router.post("/preflight")
@@ -237,7 +238,8 @@ def run_preflight(body: PreflightBody, state: AppState = Depends(get_state)) -> 
     def go():
         db = state.require_open()
         return tb.preflight(db, binary_store(state), body.build_ids,
-                            tuple(body.continue_anyway), _release_names(state))
+                            tuple(body.continue_anyway), _release_names(state),
+                            body.main_releases)
     return _guard(go)
 
 

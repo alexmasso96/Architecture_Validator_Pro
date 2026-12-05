@@ -83,7 +83,7 @@ def test_run_and_switch_there_and_back(bench):
                            json={"build_ids": [build["id"]]}))
     assert any(".o files" in p["problem"] for p in preflight["problems"])
 
-    job = _job(c, "test_build_run", {"build_ids": [build["id"]], "continue_anyway": [r1],
+    job = _job(c, "test_build_run", {"build_ids": [build["id"]], "main_releases": [build["release_id"]], "continue_anyway": [r1],
                                      "continue_reason": "not built yet"})
     assert job["status"] == "done", job
     assert job["result"]["counts"] == {"passed": 2}
@@ -121,7 +121,7 @@ def test_run_and_switch_there_and_back(bench):
 def test_changing_release_hides_builds_and_warns_about_the_folder(bench):
     c, tmp, _app, r1, r2 = bench
     build = _make_build(c, tmp)
-    _job(c, "test_build_run", {"build_ids": [build["id"]], "continue_anyway": [r1]})
+    _job(c, "test_build_run", {"build_ids": [build["id"]], "main_releases": [build["release_id"]], "continue_anyway": [r1]})
     _ok(c.put("/api/test-builds/mapped/folder", headers=AUTH,
               json={"folder": str(tmp / "mapped")}))
     _job(c, "mapped_switch", {"build_id": build["id"]})
@@ -144,7 +144,7 @@ def test_changing_release_hides_builds_and_warns_about_the_folder(bench):
 def test_run_with_problems_doesnt_start(bench):
     c, tmp, _app, _r1, _r2 = bench
     build = _make_build(c, tmp)
-    job = _job(c, "test_build_run", {"build_ids": [build["id"]]})
+    job = _job(c, "test_build_run", {"build_ids": [build["id"]], "main_releases": [build["release_id"]]})
     assert job["status"] == "failed"
     assert ".o files" in job["error"]
 
@@ -187,7 +187,7 @@ def test_project_cant_be_closed_during_a_run(bench):
 def test_store_cleanup_keeps_what_manifests_use(bench):
     c, tmp, _app, r1, _r2 = bench
     build = _make_build(c, tmp)
-    _job(c, "test_build_run", {"build_ids": [build["id"]], "continue_anyway": [r1]})
+    _job(c, "test_build_run", {"build_ids": [build["id"]], "main_releases": [build["release_id"]], "continue_anyway": [r1]})
     summary = _ok(c.get("/api/test-builds/store/summary", headers=AUTH))
     assert summary["blobs"] > 0 and summary["unreferenced"] == 0
     _ok(c.delete(f"/api/test-builds/{build['id']}", headers=AUTH))
@@ -202,7 +202,7 @@ def test_finished_run_publishes_a_shared_project(bench, monkeypatch):
     published = []
     monkeypatch.setattr(state, "publish_now", lambda: published.append(True))
     build = _make_build(c, tmp)
-    _job(c, "test_build_run", {"build_ids": [build["id"]], "continue_anyway": [r1]})
+    _job(c, "test_build_run", {"build_ids": [build["id"]], "main_releases": [build["release_id"]], "continue_anyway": [r1]})
     assert published == [True]
 
 
