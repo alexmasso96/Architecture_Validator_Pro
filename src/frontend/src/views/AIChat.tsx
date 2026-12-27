@@ -30,6 +30,16 @@ import type {
   SourceFunction,
 } from "../api/types";
 import { AgentsDialog } from "../components/AgentsDialog";
+import {
+  addUsage,
+  ContextMeter,
+  CreditsBar,
+  creditText,
+  fmtTokens,
+  TOKEN_HELP,
+  tokenText,
+  toolLabel,
+} from "../components/AgentUsage";
 import { useConfirm } from "../components/ConfirmDialog";
 import { FileIcon, FolderIcon } from "../components/Icons";
 import { buildRefIndex, EMPTY_REFS, renderChatMarkdown, type RefIndex } from "../chatMarkdown";
@@ -103,19 +113,6 @@ function savePrefs(p: ChatPrefs) {
 const uid = () =>
   (crypto.randomUUID?.() ?? `${Date.now()}${Math.random()}`).replace(/-/g, "").slice(0, 16);
 
-function fmtTokens(n: number | undefined | null): string {
-  if (!n) return "0";
-  if (n < 1000) return String(n);
-  if (n < 100_000) return `${(n / 1000).toFixed(1)}k`;
-  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
-  return `${(n / 1_000_000).toFixed(1)}M`;
-}
-
-function fmtCredits(n: number | undefined): string {
-  if (!n) return "0";
-  return Number.isInteger(n) ? String(n) : n.toFixed(2);
-}
-
 const EFFORT_LABEL: Record<string, string> = {
   none: "No reasoning",
   low: "Low effort",
@@ -124,35 +121,6 @@ const EFFORT_LABEL: Record<string, string> = {
   xhigh: "Extra-high effort",
   max: "Max effort",
 };
-
-const TOOL_VERB: Record<string, string> = {
-  read_file: "Read",
-  list_files: "Listed files",
-  search_code: "Searched",
-  get_function: "Looked up",
-  get_call_graph: "Call graph of",
-  get_mind_map: "Read the mind map",
-  get_requirements: "Read the requirements",
-  get_diff: "Read the diff",
-};
-
-function toolLabel(t: ChatToolUse): { verb: string; arg: string } {
-  const a = t.args ?? {};
-  const arg = String(a.path ?? a.query ?? a.name ?? a.pattern ?? a.file_path ?? "");
-  return { verb: TOOL_VERB[t.name] ?? t.name, arg };
-}
-
-function addUsage(a: Partial<ChatUsage>, b: Partial<ChatUsage>): ChatUsage {
-  const credits: Record<string, number> = { ...(a.credits ?? {}) };
-  for (const [k, v] of Object.entries(b.credits ?? {})) credits[k] = (credits[k] ?? 0) + v;
-  return {
-    input_tokens: (a.input_tokens ?? 0) + (b.input_tokens ?? 0),
-    output_tokens: (a.output_tokens ?? 0) + (b.output_tokens ?? 0),
-    requests: (a.requests ?? 0) + (b.requests ?? 0),
-    credits,
-    last_input_tokens: b.last_input_tokens ?? a.last_input_tokens,
-  };
-}
 
 /** The line where the function starting at `line` (1-based) ends: brace matching. */
 function functionEnd(text: string, line: number): number {
@@ -192,7 +160,7 @@ export type ChatEvent =
   | { kind: "context"; data: ChatContextBreakdown }
   | { kind: "tool"; data: { name: string; args: Record<string, unknown> } }
   | { kind: "tool_result"; data: ChatToolUse }
-  | { kind: "usage"; data: { input_tokens?: number; output_tokens?: number } }
+  | { kind: "usage"; data: { input_tokens?: number; output_tokens?: number; cached_tokens?: number; credits?: number } }
   | { kind: "token"; data: string }
   | { kind: "credits"; data: { delta: Record<string, number>; quota: ProviderUsage } }
   | { kind: "done"; data: string }
@@ -296,101 +264,6 @@ export function ModelSelect({
 }
 
 // ===========================================================================
-// Context meter (ring) and credits
-// ===========================================================================
-function ContextMeter({
-  estimate,
-  lastInput,
-}: {
-  estimate: ChatContextBreakdown | null;
-  lastInput?: number;
-}) {
-  if (!estimate) return null;
-  const used = estimate.total;
-  const pct = estimate.window ? Math.min(1, used / estimate.window) : 0;
-  const r = 7;
-  const c = 2 * Math.PI * r;
-  const tone = pct > 0.9 ? "bad" : pct > 0.7 ? "warn" : "ok";
-  const tip = [
-    `Context: ~${fmtTokens(used)} of ${fmtTokens(estimate.window)} tokens (${Math.round(pct * 100)}%)`,
-    `  Rules & agent: ${fmtTokens(estimate.system)}`,
-    `  Mind map: ${fmtTokens(estimate.mind_map)}`,
-    `  Tool definitions: ${fmtTokens(estimate.tools)}`,
-    `  Conversation: ${fmtTokens(estimate.history)}`,
-    lastInput ? `Last request (as the provider counted it, incl. tool results): ${fmtTokens(lastInput)}` : "",
-    estimate.dropped ? `Oldest ${estimate.dropped} message(s) left out to fit.` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-  return (
-    <span className={`chat-ctx ${tone}`} title={tip}>
-      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden>
-        <circle cx="9" cy="9" r={r} className="chat-ctx-bg" />
-        <circle
-          cx="9"
-          cy="9"
-          r={r}
-          className="chat-ctx-fg"
-          strokeDasharray={`${c * pct} ${c}`}
-          transform="rotate(-90 9 9)"
-        />
-      </svg>
-      {fmtTokens(used)}/{fmtTokens(estimate.window)}
-    </span>
-  );
-}
-
-function CreditsBar({
-  providerId,
-  usage,
-  session,
-  onRefresh,
-}: {
-  providerId: string;
-  usage: ProviderUsage | null;
-  session: Partial<ChatUsage>;
-  onRefresh: () => void;
-}) {
-  const tokens = `${fmtTokens(session.input_tokens)} in · ${fmtTokens(session.output_tokens)} out · ${session.requests ?? 0} request${session.requests === 1 ? "" : "s"}`;
-  let account: React.ReactNode = null;
-  if (usage?.kind === "quota") {
-    if (!usage.signed_in) account = <span>Copilot: not signed in</span>;
-    else {
-      const chat = usage.quotas?.chat;
-      const prem = usage.quotas?.premium_interactions;
-      const parts: string[] = [];
-      if (chat) parts.push(chat.unlimited ? "Chat: unlimited" : `Chat credits: ${fmtCredits(chat.remaining)}/${fmtCredits(chat.entitlement)} left`);
-      if (prem && prem.has_quota) parts.push(prem.unlimited ? "Premium: unlimited" : `Premium: ${fmtCredits(prem.remaining)}/${fmtCredits(prem.entitlement)}`);
-      account = (
-        <span title={`Plan: ${usage.plan || "?"}${usage.sku ? ` (${usage.sku})` : ""}${usage.reset_date ? `\nResets on ${usage.reset_date}` : ""}`}>
-          {parts.join(" · ") || "Copilot"}
-          {usage.reset_date ? ` · resets ${usage.reset_date}` : ""}
-        </span>
-      );
-    }
-  } else if (usage?.kind === "local") {
-    account = <span>Self-hosted — no credits</span>;
-  } else if (usage?.kind === "tokens") {
-    account = <span title="This provider doesn't report a balance; the chat counts tokens.">Billed per token</span>;
-  }
-  const spent = Object.entries(session.credits ?? {}).filter(([, v]) => v > 0);
-  return (
-    <div className="chat-credits">
-      <span className="chat-credits-acct">
-        {account}
-        {providerId === "copilot" && (
-          <button className="chat-mini-btn" title="Refresh credits" onClick={onRefresh}>⟳</button>
-        )}
-      </span>
-      <span className="chat-credits-sess" title="Used by this chat">
-        This chat: {spent.length ? spent.map(([k, v]) => `${fmtCredits(v)} ${k === "chat" ? "credit" + (v === 1 ? "" : "s") : k}`).join(", ") + " · " : ""}
-        {tokens}
-      </span>
-    </div>
-  );
-}
-
-// ===========================================================================
 // One message
 // ===========================================================================
 const MessageView = memo(function MessageView({
@@ -418,7 +291,7 @@ const MessageView = memo(function MessageView({
   onSubmitEdit: (i: number, text: string, providerId: string, model: string) => void;
   onRollback: (i: number) => void;
   onRetry: (i: number, providerId?: string, model?: string) => void;
-  onOpenFile: (file: string, line?: number) => void;
+  onOpenFile: (file: string, line?: number, end?: number) => void;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const html = useMemo(
@@ -506,9 +379,10 @@ const MessageView = memo(function MessageView({
         {turn.model ? <span title={turn.provider_id}>{turn.model}</span> : "Assistant"}
         {turn.effort ? <span className="chat-role-tag">{turn.effort}</span> : null}
         {turn.usage && (turn.usage.input_tokens || turn.usage.output_tokens) ? (
-          <span className="chat-role-tag" title="Tokens this answer used (all its requests)">
-            {fmtTokens(turn.usage.input_tokens)} in · {fmtTokens(turn.usage.output_tokens)} out
-            {turn.usage.credits?.chat ? ` · ${fmtCredits(turn.usage.credits.chat)} credit` : ""}
+          <span className="chat-role-tag" title={TOKEN_HELP}>
+            {creditText(turn.usage.credits) ? `${creditText(turn.usage.credits)} · ` : ""}
+            {tokenText(turn.usage)}
+            {(turn.usage.requests ?? 0) > 1 ? ` · ${turn.usage.requests} requests` : ""}
           </span>
         ) : null}
       </div>
@@ -520,20 +394,25 @@ const MessageView = memo(function MessageView({
           <ul>
             {turn.tools.map((t, i) => {
               const { verb, arg } = toolLabel(t);
-              const file = t.name === "read_file" ? String(t.args?.path ?? "") : "";
-              const fnRef = t.name === "get_function" || t.name === "get_call_graph"
-                ? refs.functions.get(String(t.args?.name ?? "")) : undefined;
+              // The path can carry its lines: "body/windows.c:120-180".
+              const read = t.name === "read_file" ? /^(.*?)(?::(\d+)(?:-(\d+))?)?$/.exec(String(t.args?.path ?? "")) : null;
+              const file = read?.[1] ?? "";
+              const from = Number(read?.[2] ?? t.args?.start_line) || undefined;
+              const to = Number(read?.[3] ?? t.args?.end_line) || undefined;
+              const names = Array.isArray(t.args?.names) ? t.args.names : [t.args?.names ?? t.args?.name];
+              const fnRef = names.length === 1 && ["get_function", "get_call_graph", "find_references"].includes(t.name)
+                ? refs.functions.get(String(names[0] ?? "")) : undefined;
               return (
                 <li key={i} className={t.error ? "err" : ""} title={t.preview ? t.preview : undefined}>
                   <span className="chat-tool-verb">{verb}</span>{" "}
                   {file ? (
-                    <a className="code-ref" onClick={() => onOpenFile(file)}>{arg}</a>
+                    <a className="code-ref" onClick={() => onOpenFile(file, from, to)}>{arg}</a>
                   ) : fnRef ? (
                     <a className="code-ref fn" onClick={() => onOpenFile(fnRef.file, fnRef.line)}>{arg}</a>
                   ) : (
                     arg && <code>{arg}</code>
                   )}
-                  {t.chars !== undefined && <span className="chat-tool-size"> · {fmtTokens(Math.ceil(t.chars / 4))} tok</span>}
+                  {t.chars !== undefined && <span className="chat-tool-size"> · {fmtTokens(Math.ceil(t.chars / 3))} tok</span>}
                 </li>
               );
             })}
@@ -808,6 +687,17 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
+  // accounts or an Ollama context size changed in AI Settings
+  const [settingsRev, setSettingsRev] = useState(0);
+  useEffect(() => {
+    const onChange = () => {
+      setSettingsRev((n) => n + 1);
+      api.get<ProvidersResponse>("/ai/providers").then((r) => setProviders(r.providers)).catch(() => {});
+    };
+    window.addEventListener("ai-settings-changed", onChange);
+    return () => window.removeEventListener("ai-settings-changed", onChange);
+  }, []);
+
   // model info + account credits follow the picked model
   useEffect(() => {
     if (!prefs.providerId || !prefs.model) {
@@ -821,13 +711,20 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
     return () => {
       alive = false;
     };
-  }, [prefs.providerId, prefs.model]);
+  }, [prefs.providerId, prefs.model, settingsRev]);
 
+  // A reply can arrive after another account was picked: it isn't about that one.
+  const providerRef = useRef(prefs.providerId);
+  providerRef.current = prefs.providerId;
   const refreshAccount = useCallback((refresh = false) => {
-    if (!prefs.providerId) return;
-    api.get<ProviderUsage>(`/ai/usage/${prefs.providerId}${refresh ? "?refresh=true" : ""}`)
-      .then(setAccount)
-      .catch(() => setAccount(null));
+    const asked = prefs.providerId;
+    if (!asked) return;
+    const show = (u: ProviderUsage | null) => {
+      if (providerRef.current === asked) setAccount(u);
+    };
+    api.get<ProviderUsage>(`/ai/usage/${asked}${refresh ? "?refresh=true" : ""}`)
+      .then(show)
+      .catch(() => show(null));
   }, [prefs.providerId]);
   useEffect(() => refreshAccount(), [refreshAccount]);
 
@@ -871,7 +768,7 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
         .catch(() => {});
     }, 350);
     return () => clearTimeout(t);
-  }, [messages, input, prefs.providerId, prefs.model, chatBody]);
+  }, [messages, input, prefs.providerId, prefs.model, chatBody, settingsRev]);
 
   // --- saving -------------------------------------------------------------------
   const saveSession = useCallback(
@@ -942,7 +839,14 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
               break;
             }
             case "usage": {
-              const u = { input_tokens: ev.data.input_tokens ?? 0, output_tokens: ev.data.output_tokens ?? 0, requests: 1, last_input_tokens: ev.data.input_tokens };
+              const u: Partial<ChatUsage> = {
+                input_tokens: ev.data.input_tokens ?? 0,
+                output_tokens: ev.data.output_tokens ?? 0,
+                cached_tokens: ev.data.cached_tokens ?? 0,
+                requests: 1,
+                last_input_tokens: ev.data.input_tokens,
+                credits: ev.data.credits ? { ai_credits: ev.data.credits } : {},
+              };
               asst = { ...asst, usage: addUsage(asst.usage ?? {}, u) };
               usage = addUsage(usage, u);
               break;
@@ -953,7 +857,7 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
             case "credits":
               asst = { ...asst, usage: addUsage(asst.usage ?? {}, { credits: ev.data.delta }) };
               usage = addUsage(usage, { credits: ev.data.delta });
-              if (ev.data.quota) setAccount({ ...ev.data.quota, kind: "quota", signed_in: true });
+              if (ev.data.quota && providerRef.current === providerId) setAccount({ ...ev.data.quota, kind: "quota", signed_in: true });
               break;
             case "error":
               asst = { ...asst, error: ev.data };
@@ -1186,6 +1090,7 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
   const noProviders = providers.length > 0 && !providers.some((p) => p.configured && p.models.length);
   const ctxChoices = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
   const isOllama = prefs.providerId === "ollama";
+  const ctxSource = { server: "server", settings: "AI Settings", app: "app default" }[modelInfo?.context_source ?? "app"];
   const maxCtx = isOllama ? modelInfo?.max_context_tokens ?? 131072 : modelInfo?.context_tokens ?? 128000;
 
   return (
@@ -1334,7 +1239,7 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
                 onSubmitEdit={onSubmitEdit}
                 onRollback={onRollback}
                 onRetry={onRetry}
-                onOpenFile={(f, l) => openFile(f, l, undefined, l ? "fn" : undefined)}
+                onOpenFile={(f, l, e) => openFile(f, l, e, l && !e ? "fn" : undefined)}
               />
             ))
           )}
@@ -1378,20 +1283,24 @@ export function AIChat({ toast }: { toast: (msg: string) => void }) {
             )}
             <select
               className="chat-pick"
-              title={isOllama ? "Context window Ollama runs the model with (num_ctx)" : "How much of the model's context window the chat may fill"}
+              title={isOllama ? "Context window Ollama runs the model with (num_ctx). The first choice is the size set for the model on the server, unless AI Settings has one." : "How much of the model's context window the chat may fill"}
               value={String((isOllama ? prefs.settings.num_ctx : prefs.settings.context_limit) ?? "")}
               onChange={(e) => {
                 const v = e.target.value ? +e.target.value : null;
                 setSettings(isOllama ? { num_ctx: v } : { context_limit: v });
               }}
             >
-              <option value="">{isOllama ? `Context: server (${fmtTokens(modelInfo?.context_tokens)})` : `Context: full (${fmtTokens(modelInfo?.context_tokens)})`}</option>
+              <option value="">{isOllama ? `Context: ${fmtTokens(modelInfo?.context_tokens)} (${ctxSource})` : `Context: full (${fmtTokens(modelInfo?.context_tokens)})`}</option>
               {ctxChoices.filter((n) => n <= (maxCtx || 0) || n <= 8192).map((n) => (
                 <option key={n} value={n}>Context: {fmtTokens(n)}</option>
               ))}
             </select>
             <span className="spacer" />
-            <ContextMeter estimate={estimate} lastInput={last?.usage?.last_input_tokens} />
+            <ContextMeter
+              estimate={estimate}
+              lastInput={last?.usage?.last_input_tokens}
+              live={streaming ? messages[messages.length - 1]?.usage?.last_input_tokens : undefined}
+            />
             <div className="chatx-settings-wrap">
               <button className="chat-mini-btn" title="Chat settings" onClick={() => setSettingsOpen((v) => !v)}>⋯</button>
               {settingsOpen && (

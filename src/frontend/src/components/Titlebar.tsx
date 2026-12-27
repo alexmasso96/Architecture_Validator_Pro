@@ -1,4 +1,5 @@
 import { getIconLabels, useSetting } from "../settings";
+import { AIQueue } from "./AIQueue";
 
 export const TABS = [
   "Workspace",
@@ -26,6 +27,7 @@ export function Titlebar({
   onImportProfile,
   onColumns,
   onPrefs,
+  toast,
 }: {
   projectName: string;
   release: string | null;
@@ -38,6 +40,7 @@ export function Titlebar({
   onImportProfile: () => void;
   onColumns: () => void;
   onPrefs: () => void;
+  toast: (m: string) => void;
 }) {
   const showLabels = useSetting(getIconLabels);
   return (
@@ -78,6 +81,7 @@ export function Titlebar({
           <span className="tb-glyph">▦</span>
           {showLabels && <span className="tb-label">Columns</span>}
         </button>
+        <AIQueue toast={toast} showLabel={showLabels} />
         <button className="tb-icon" title="Preferences" onClick={onPrefs}>
           <span className="tb-glyph">⚙</span>
           {showLabels && <span className="tb-label">Settings</span>}

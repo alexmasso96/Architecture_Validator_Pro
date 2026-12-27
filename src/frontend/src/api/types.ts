@@ -281,6 +281,8 @@ export interface ChangelogResponse {
   diff_hash: string | null;
   files: ChangelogFile[];
   ai_change_log: string;
+  ai_model: string;
+  ai_at: string;
 }
 
 // ASPICE change-history log. Read-only, newest-first entries for the active
@@ -388,6 +390,7 @@ export interface InjectionHook {
   resolved_index: number | null;
   confidence: number;
   anchor: "both" | "above" | "below" | "none";
+  reason?: "" | "pair" | "unsure" | "changed" | "inside"; // why it's a conflict despite its anchors
 }
 
 export interface ResolveResult {
@@ -421,6 +424,67 @@ export interface SourceFunction {
   name: string;
   rel_path: string;
   line: number;
+}
+
+// Overnight queue — mirrors Logic_AI_Queue.py.
+export type QueueKind = "generate" | "target" | "target_run";
+export type QueueStatus = "waiting" | "running" | "done" | "partly" | "failed" | "stopped";
+export interface QueueItem {
+  id: string;
+  kind: QueueKind;
+  title: string;
+  params: Record<string, unknown>;
+  status: QueueStatus;
+  log: string[];
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+  answer?: string;
+  result?: string;
+  usage?: { input_tokens?: number; output_tokens?: number; cached_tokens?: number; credits?: number };
+  tests?: { id: number; key: string; title: string; what: string }[];
+}
+export interface QueueView {
+  items: QueueItem[];
+  run: {
+    status?: QueueStatus;
+    start_at?: string | null;
+    stop_at?: string | null;
+    max_credits?: number | null;
+    began_at?: string;
+    ended_at?: string;
+    credits?: number;
+    note?: string;
+  };
+  can_edit: boolean;
+}
+
+// Hooks from sources that already have the test code in them — mirrors
+// ImportPlan.summary() in Application_Logic/Logic_Hook_Import.py.
+export type HookImportMode = "hooks" | "file" | "new" | "skip";
+export interface HookImportFile {
+  rel_path: string;
+  status: "hooks" | "file" | "new";
+  modes: HookImportMode[];
+  mode: HookImportMode; // what's done with it unless the user picks another
+  hooks: number;
+  added: number;
+  removed: number;
+  note: string;
+  warning: string;
+}
+export interface HookImportPlan {
+  plan_id: string;
+  folder: string;
+  original_folder: string;
+  info: {
+    same: number;
+    unread: number;
+    outside: number;
+    missing: number;
+    last: { hooks: number; files: number; file_names: string[]; edited: string[] };
+  };
+  files: HookImportFile[];
 }
 
 export interface HelperImportPreview {
@@ -651,6 +715,8 @@ export interface JobPayload {
   progress: number | null;
   message: string;
   error?: string;
+  /** What the job returned, once it is done (or was cancelled part way). */
+  result?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +725,10 @@ export interface JobPayload {
 export interface AIModelInfo {
   id: string;
   context_tokens: number;
+  /** Ollama: where context_tokens comes from. "server": set there for the model,
+   *  or its default; "settings": AI Settings; "app": the server's is unknown or
+   *  too small, so the app's default. */
+  context_source?: "server" | "settings" | "app";
   /** Ollama: the largest window the model takes. */
   max_context_tokens?: number | null;
   max_output_tokens?: number | null;
@@ -712,11 +782,24 @@ export interface ChatToolUse {
   error?: boolean;
 }
 
+/** Result of the generate_tests job. */
+export interface TestGenerationResult {
+  output_path: string | null;
+  cases: number;
+  failed: { id: string; title: string; error: string }[];
+  stopped: boolean;
+  usage: { input_tokens?: number; output_tokens?: number; cached_tokens?: number; credits?: number };
+}
+
 export interface ChatUsage {
   input_tokens: number;
   output_tokens: number;
+  /** The part of input_tokens read from the provider's cache, which costs a
+   *  fraction of new input. */
+  cached_tokens?: number;
   requests: number;
-  /** Copilot credits spent, by quota id. */
+  /** Copilot credits spent: "ai_credits" as Copilot reported them, or by quota
+   *  id when they are the change in the balance. */
   credits?: Record<string, number>;
   /** The last request's prompt size: what the conversation fills now. */
   last_input_tokens?: number;
@@ -902,6 +985,8 @@ export interface TargetConfig {
   winidea_dir: string;
   probe: string;
   test_timeout_s: number;
+  /** Folder for the diagnostic logs; "" writes none. */
+  log_dir: string;
   busy?: string | null;
 }
 

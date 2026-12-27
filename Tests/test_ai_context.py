@@ -125,49 +125,24 @@ def test_parse_hlt_detects_existing_lowlevel(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Source context
-# ---------------------------------------------------------------------------
-
-def test_build_source_context_scores_and_includes(tmp_path):
-    (tmp_path / "temp.c").write_text(
-        "void IfTemp_read(void){ int temperature = 5; }", encoding="utf-8")
-    (tmp_path / "unrelated.c").write_text(
-        "void foo(void){ int bar = 0; }", encoding="utf-8")
-    out = ctx.build_source_context(str(tmp_path), ["IfTemp temperature read"], budget_chars=5000)
-    assert "temp.c" in out
-    assert "IfTemp_read" in out
-
-
-def test_build_source_context_empty_when_no_source():
-    assert ctx.build_source_context("", ["x"]) == ""
-    assert ctx.build_source_context("/no/such/path", ["x"]) == ""
-
-
-def test_build_source_context_respects_budget(tmp_path):
-    big = "int x; // keyword padding\n" * 5000
-    (tmp_path / "big.c").write_text("keyword\n" + big, encoding="utf-8")
-    out = ctx.build_source_context(str(tmp_path), ["keyword"], budget_chars=1000)
-    assert len(out) <= 1300  # header + truncated body, bounded
-
-
-def test_extract_keywords_filters_stopwords_and_short():
-    kws = ctx.extract_keywords(["The test shall verify temperature reading"])
-    assert "temperature" in kws
-    assert "the" not in kws and "test" not in kws  # stopwords
-    assert all(len(k) >= 3 for k in kws)
-
-
-# ---------------------------------------------------------------------------
 # Message assembly + output writing
 # ---------------------------------------------------------------------------
 
-def test_build_messages():
-    msgs = ctx.build_messages("RULES", "PROMPT", "## Test Case: TC.001\nGiven...", "SRC")
-    assert msgs[0]["role"] == "system"
-    assert "PROMPT" in msgs[0]["content"] and "RULES" in msgs[0]["content"]
-    assert msgs[1]["role"] == "user"
-    assert "SRC" in msgs[1]["content"]
-    assert "TC.001" in msgs[1]["content"]
+def test_prompt_parts():
+    system = ctx.build_system_prompt("RULES", "PROMPT")
+    assert "PROMPT" in system and "RULES" in system
+    (msg,) = ctx.build_case_message(
+        "## Test Case: TC.001\nGiven...\n\n### Low Level Test Case Design\n\nan old design")
+    assert msg["role"] == "user"
+    assert "TC.001" in msg["content"] and "Given..." in msg["content"]
+    assert "an old design" not in msg["content"]      # this one replaces it
+
+
+def test_clean_generated_drops_words_before_the_header():
+    text = "I looked at the code. Here it is:\n\n### Low Level Test Case Design\n1. Set a breakpoint"
+    assert ctx.clean_generated(text) == "1. Set a breakpoint"
+    assert ctx.clean_generated("1. See `### Low Level Test Case Design` below") \
+        == "1. See `### Low Level Test Case Design` below"
 
 
 def test_write_lowlevel_output(tmp_path):
@@ -203,7 +178,8 @@ def test_write_lowlevel_no_duplicate_header(tmp_path):
     parsed = ctx.parse_hlt_file(str(p))
     cases = parsed["test_cases"]
     # Model echoes the header back, as real models do.
-    gen = {cases[0]["id"]: "### Low Level Test Case Design\n\n1. Set breakpoint."}
+    gen = {cases[0]["id"]: ctx.clean_generated(
+        "### Low Level Test Case Design\n\n1. Set breakpoint.")}
     out_path = ctx.write_lowlevel_output(
         str(tmp_path), parsed["model_name"], parsed["title"], cases, gen)
     content = open(out_path, encoding="utf-8").read()

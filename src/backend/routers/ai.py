@@ -20,8 +20,10 @@ SSE bus uses).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -30,6 +32,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from Application_Logic import Logic_AI_Providers as providers
 from Application_Logic import Logic_AI_Credentials as creds
+from Application_Logic.Logic_Target_Log import TargetLog, shorten
 
 from ..deps import get_state
 from ..security import require_token
@@ -71,7 +74,8 @@ def _provider_view(p) -> dict:
             "default_base_url": p.default_base_url,
             "supports_tools": bool(ep.get("supports_tools")),
             "use_proxy": bool(ep.get("use_proxy")),
-            "num_ctx": ep.get("num_ctx"),
+            # None: the size set on the server for each model is used.
+            "num_ctx": p.chosen_num_ctx() if isinstance(p, providers.OllamaProvider) else None,
             "has_api_key": bool(creds.get_key(p.id)),  # never the key itself
         }
     return view
@@ -111,6 +115,7 @@ def set_provider_endpoint(provider_id: str, body: EndpointBody) -> dict:
            "supports_tools": body.supports_tools, "use_proxy": body.use_proxy}
     if body.num_ctx is not None:
         cfg["num_ctx"] = body.num_ctx
+        cfg["num_ctx_chosen"] = True     # see OllamaProvider.chosen_num_ctx
     creds.set_endpoint(provider_id, cfg)
     if body.api_key is not None:
         creds.set_key(provider_id, body.api_key)   # "" clears
@@ -401,7 +406,6 @@ class ChatBody(BaseModel):
     target_test_id: Optional[int] = None
 
 
-_FILE_TOOLS = {"read_file", "list_files", "search_code"}
 # Room kept free for the answer when fitting the history into the window.
 _OUTPUT_RESERVE = 4096
 
@@ -418,7 +422,8 @@ def _chat_scope(state: AppState, body: ChatBody):
     return db, mid, rid
 
 
-def _chat_parts(state: AppState, body: ChatBody) -> dict:
+def _chat_parts(state: AppState, body: ChatBody, window: Optional[int] = None,
+                target: Optional[dict] = None) -> dict:
     """The pieces of the request, each kept apart so the context meter can
     show what fills the window: rules (project + agent + rule files), mind
     map, tools and the executor that runs them."""
@@ -445,27 +450,29 @@ def _chat_parts(state: AppState, body: ChatBody) -> dict:
     if body.use_tools:
         source = release_source_provider(db, rid) if db is not None else None
         has_source = source is not None
-        tools = agents.tools_for_agent(agent, ai_tools.default_tools())
-        if source is None:
-            tools = [t for t in tools if t.name not in _FILE_TOOLS]
-        if db is None:
-            tools = []
-        if tools:
+        if db is not None:
             diff_hash = db.get_meta("ai_last_diff_hash") or ""
+            tools = ai_tools.offered_tools(
+                agents.tools_for_agent(agent, ai_tools.default_tools()), db, has_source,
+                bool(mind_map) and body.map_scope != "project", mid, diff_hash)
+        if tools:
+            system += "\n\n# LOOKING THINGS UP\n" + ai_tools.lookup_rules(
+                {t.name for t in tools})
             executor = ai_tools.ToolExecutor(None, db=db, model_id=mid if mid is not None else -1,
                                              diff_hash=diff_hash, provider=source,
-                                             release_id=rid)
+                                             release_id=rid, window_tokens=window)
     if body.live_target and db is not None:
         system, tools, executor = _with_target_tools(state, body, db, mid, rid, system,
-                                                     tools, executor)
+                                                     tools, executor, **(target or {}))
     return {"agent": agent, "system": system, "mind_map": mind_map, "tools": tools,
             "executor": executor, "has_source": has_source,
             "has_mind_map": bool(mind_map), "project_open": db is not None}
 
 
 def _with_target_tools(state: AppState, body: ChatBody, db, mid, rid, system, tools,
-                       executor):
-    """Add the live-ECU tools, their rules and the selected test to a chat."""
+                       executor, on_test_change=None, session=None, stop_check=lambda: False):
+    """Add the live-ECU tools, their rules and the selected test to a chat.
+    ``session`` holds the connection: the chat's, or the overnight queue's."""
     from Application_Logic import Logic_AI_Target_Tools as target_tools
     from Application_Logic.Logic_File_Locking import FileLockManager
     from .. import target_session as ts
@@ -479,38 +486,51 @@ def _with_target_tools(state: AppState, body: ChatBody, db, mid, rid, system, to
     system = system + "\n\n" + target_tools.system_prompt(
         selected, body.allow_target_writes, suites=tt.suite_names(db),
         current=models.get(mid, ""), allow_flash=body.allow_target_flash)
+    session = session or ts.AI_SESSION
+
+    def on_change(tid):
+        state.bus.publish("db-changed", {"reason": "target-tests-changed", "test_id": tid})
+        if on_test_change is not None:
+            on_test_change(tid)
+
     names = {t.name for t in tools}
     tools = list(tools) + [t for t in target_tools.target_tools() if t.name not in names]
     executor = target_tools.TargetToolExecutor(
-        executor, get_backend=lambda: ts.AI_SESSION.get(ts.get_config(state)), db=db,
+        executor, get_backend=lambda: session.get(ts.get_config(state)), db=db,
         user=FileLockManager.get_username(), allow_writes=body.allow_target_writes,
         allow_flash=body.allow_target_flash,
         can_edit=bool(state.can_edit),
         release_id=rid, model_id=mid,
-        on_change=lambda tid: state.bus.publish(
-            "db-changed", {"reason": "target-tests-changed", "test_id": tid}),
-        audit=ts.AI_SESSION.log)
+        on_change=on_change,
+        audit=session.log, stop_check=stop_check,
+        test_timeout_s=float(ts.get_config(state).get("test_timeout_s") or 120))
     return system, tools, executor
 
 
-def _context_window(body: ChatBody) -> int:
+def _target_log_dir(state: AppState) -> str:
+    from .. import target_session as ts
     try:
-        info = providers.get_provider(body.provider_id).model_info(body.model)
-    except Exception:  # noqa: BLE001 — an unknown model still gets a meter
-        info = {"context_tokens": providers.context_window_for(body.model)}
-    window = int(info.get("context_tokens") or 0) or providers.context_window_for(body.model)
-    if body.provider_id == "ollama" and body.options.num_ctx:
-        window = int(body.options.num_ctx)
+        return ts.get_config(state).get("log_dir", "")
+    except ProjectError:
+        return ""
+
+
+def _context_window(body: ChatBody, starting: bool = False) -> int:
+    window = providers.context_window(body.provider_id, body.model,
+                                      num_ctx=body.options.num_ctx, starting=starting)
     if body.options.context_limit:
         window = min(window, int(body.options.context_limit))
     return window
 
 
-def _breakdown(parts: dict, messages: list[dict], window: int) -> dict:
-    est = providers.estimate_tokens
+def _breakdown(parts: dict, messages: list[dict], window: int, scale: float = 1.0) -> dict:
+    """Estimated tokens per part. ``scale``: what the model was seen to count
+    per estimated token (providers.token_scale)."""
+    def est(value):
+        return round(providers.estimate_tokens(value) * scale)
     tools_tok = est([{"name": t.name, "description": t.description,
                       "parameters": t.input_schema} for t in parts["tools"]])
-    history = _history_tokens(messages)
+    history = round(_history_tokens(messages) * scale)
     system = est(parts["system"])
     mind = est(parts["mind_map"])
     total = system + mind + tools_tok + history
@@ -525,13 +545,14 @@ def _history_tokens(messages: list[dict]) -> int:
     return sum(providers.estimate_tokens(m.get("content", "")) for m in messages)
 
 
-def _fit_history(messages: list[dict], fixed_tokens: int, window: int) -> tuple[list[dict], int]:
+def _fit_history(messages: list[dict], fixed_tokens: int, window: int,
+                 scale: float = 1.0) -> tuple[list[dict], int]:
     """Drop the oldest turns until the request fits the window (keeping the
     last user message). Returns (messages, how many were dropped)."""
     msgs = list(messages)
     budget = window - _OUTPUT_RESERVE - fixed_tokens
     dropped = 0
-    while len(msgs) > 1 and _history_tokens(msgs) > budget:
+    while len(msgs) > 1 and _history_tokens(msgs) * scale > budget:
         msgs.pop(0)
         dropped += 1
         # Never start on an assistant turn.
@@ -545,8 +566,9 @@ def _fit_history(messages: list[dict], fixed_tokens: int, window: int) -> tuple[
 def chat_context(body: ChatBody, state: AppState = Depends(get_state)) -> dict:
     """What a chat request with this body would put in the model's context
     (estimated tokens per part), before sending it."""
-    parts = _chat_parts(state, body)
-    return _breakdown(parts, body.messages, _context_window(body))
+    window = _context_window(body)
+    return _breakdown(_chat_parts(state, body, window), body.messages, window,
+                      providers.token_scale(body.provider_id, body.model))
 
 
 @router.get("/model-info")
@@ -559,8 +581,11 @@ def model_info(provider_id: str, model: str) -> dict:
     return p.model_info(model)
 
 
-# Last quota seen per provider — the credits a turn used are the change.
+# Last quota seen per provider, and when. Copilot reports what a request cost;
+# for a reply that doesn't, the turn's credits are the change in the quota.
 _quota_cache: dict = {}
+_quota_seen: dict = {}
+_QUOTA_FRESH_S = 60
 _quota_lock = threading.Lock()
 
 
@@ -573,7 +598,20 @@ def _fetch_quota(provider_id: str) -> Optional[dict]:
     q = p.quota()
     with _quota_lock:
         _quota_cache[provider_id] = q
+        _quota_seen[provider_id] = time.monotonic()
     return q
+
+
+def _quota_before(provider_id: str) -> Optional[dict]:
+    """The quota as a turn starts. An older one would add what was used
+    elsewhere since (VS Code, another chat) to this turn."""
+    with _quota_lock:
+        if time.monotonic() - _quota_seen.get(provider_id, -1e9) < _QUOTA_FRESH_S:
+            return _quota_cache.get(provider_id)
+    try:
+        return _fetch_quota(provider_id)
+    except Exception:  # noqa: BLE001 — the balance must never cost the answer
+        return None
 
 
 def _quota_delta(before: Optional[dict], after: Optional[dict]) -> dict:
@@ -582,7 +620,7 @@ def _quota_delta(before: Optional[dict], after: Optional[dict]) -> dict:
         return out
     for qid, a in (after.get("quotas") or {}).items():
         b = (before.get("quotas") or {}).get(qid)
-        if b is None:
+        if b is None or qid == "completions":      # inline suggestions in the editor
             continue
         d = round(float(a.get("used", 0)) - float(b.get("used", 0)), 4)
         if not d:
@@ -616,6 +654,100 @@ def provider_usage(provider_id: str, refresh: bool = False) -> dict:
     return {"kind": "quota", "signed_in": True, **(q or {})}
 
 
+def run_turn(state: AppState, body: ChatBody, push, stop_check, extra_system: str = "",
+             on_test_change=None, session=None) -> str:
+    """:func:`_turn`, with the target kept for it while it works."""
+    from .. import target_session as ts
+    session = session or ts.AI_SESSION
+    with session.turn(stop_check) if body.live_target else contextlib.nullcontext():
+        return _turn(state, body, push, stop_check, extra_system,
+                     {"on_test_change": on_test_change, "session": session, "stop_check": stop_check})
+
+
+def _turn(state: AppState, body: ChatBody, push, stop_check, extra_system: str, target: dict) -> str:
+    """One agent turn: the answer. ``push(kind, payload)`` gets the events that
+    ``chat`` streams, apart from the last one. Raises when there's no answer.
+    ``on_test_change(test id)`` in ``target`` hears of target tests the AI wrote."""
+    provider = providers.get_provider(body.provider_id)
+    before = None
+    spent = []           # credits Copilot reported, per request
+    log = TargetLog()    # Target Tests' diagnostic log, when one is set up
+
+    def on_usage(usage):
+        if "credits" in usage:
+            spent.append(usage["credits"])
+        log.write("USAGE", str(usage))
+        push("usage", usage)
+
+    def on_tool_result(name, args, out):
+        log.write("TOOL", f"{name}({shorten(args, 2000)})\n{shorten(out, 30_000)}")
+        push("tool_result", {"name": name, "args": args, "chars": len(out),
+                             "preview": out[:400], "error": out.startswith("ERROR:")})
+
+    def push_credits():
+        """The balance after the turn, also after a failed one: it cost too."""
+        if body.provider_id != "copilot":
+            return
+        try:
+            after = _fetch_quota("copilot")
+        except Exception:  # noqa: BLE001 — the balance must never cost the answer
+            return
+        # Reported costs were already sent with each usage event.
+        push("credits", {"delta": {} if spent else _quota_delta(before, after),
+                         "estimated": not spent, "quota": after})
+
+    try:
+        window = _context_window(body, starting=True)
+        parts = _chat_parts(state, body, window, target)
+        if extra_system:
+            parts["system"] += "\n\n" + extra_system
+        scale = providers.token_scale(body.provider_id, body.model)
+        first = _breakdown(parts, body.messages, window, scale)
+        fixed = first["system"] + first["mind_map"] + first["tools"]
+        messages, dropped = _fit_history(body.messages, fixed, window, scale)
+        system_prompt = parts["system"] + (
+            "\n\n" + parts["mind_map"] if parts["mind_map"] else "")
+        options = body.options.model_dump(exclude_none=True)
+        if body.provider_id == "ollama":
+            # One size for the whole question, and the one the loop trims to.
+            options["num_ctx"] = window
+        if body.provider_id == "copilot":
+            before = _quota_before("copilot")
+        push("context", {**_breakdown(parts, messages, window, scale), "dropped": dropped})
+        if body.live_target:
+            log = TargetLog.start(_target_log_dir(state), "ai-answer")
+            log.write("MODEL", f"{body.provider_id} {body.model}, context {window}, {options}\n"
+                               f"tools: {', '.join(t.name for t in parts['tools'])}\n"
+                               f"memory writes {body.allow_target_writes}, flashing "
+                               f"{body.allow_target_flash}")
+            log.write("SYSTEM", system_prompt)
+            for m in messages:
+                log.write(m["role"].upper()[:6], str(m.get("content", "")))
+        executor = parts["executor"]
+        text = providers.generate_with_tools(
+            body.provider_id, body.model, messages, parts["tools"],
+            tool_executor=(executor.execute if executor else (lambda n, a: "(no tools)")),
+            system_prompt=system_prompt, options=options,
+            on_tool_call=lambda name, args: push("tool", {"name": name, "args": args}),
+            on_tool_result=on_tool_result,
+            on_usage=on_usage, stop_check=stop_check, context_window=window,
+            on_context_freed=getattr(executor, "forget", None))
+        if not text:
+            raise providers.AIGenerationError(
+                f"{provider.label} returned no answer — try again, or another model.")
+        log.write("ANSWER", text)
+        push("token", text)
+    except providers.AIStopped:
+        push_credits()
+        raise
+    except Exception as e:
+        log.error("The answer failed", e)
+        push_credits()
+        raise
+    push_credits()
+    return text
+
+
 @router.post("/chat")
 async def chat(body: ChatBody, request: Request,
                state: AppState = Depends(get_state)) -> Response:
@@ -632,14 +764,6 @@ async def chat(body: ChatBody, request: Request,
         raise HTTPException(status_code=409,
                             detail=f"Provider '{body.provider_id}' is not configured.")
 
-    parts = _chat_parts(state, body)
-    window = _context_window(body)
-    first = _breakdown(parts, body.messages, window)
-    fixed = first["system"] + first["mind_map"] + first["tools"]
-    messages, dropped = _fit_history(body.messages, fixed, window)
-    system_prompt = parts["system"] + ("\n\n" + parts["mind_map"] if parts["mind_map"] else "")
-    options = body.options.model_dump(exclude_none=True)
-
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     stop = threading.Event()
@@ -649,39 +773,8 @@ async def chat(body: ChatBody, request: Request,
         loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
 
     def worker():
-        before = None
         try:
-            if body.provider_id == "copilot":
-                with _quota_lock:
-                    before = _quota_cache.get("copilot")
-                if before is None:
-                    try:
-                        before = _fetch_quota("copilot")
-                    except providers.AIError:
-                        before = None
-            push("context", {**_breakdown(parts, messages, window), "dropped": dropped})
-            executor = parts["executor"]
-            text = providers.generate_with_tools(
-                body.provider_id, body.model, messages, parts["tools"],
-                tool_executor=(executor.execute if executor else (lambda n, a: "(no tools)")),
-                system_prompt=system_prompt, options=options,
-                on_tool_call=lambda name, args: push("tool", {"name": name, "args": args}),
-                on_tool_result=lambda name, args, out: push("tool_result", {
-                    "name": name, "args": args, "chars": len(out),
-                    "preview": out[:400], "error": out.startswith("ERROR:")}),
-                on_usage=lambda u: push("usage", u),
-                stop_check=stop.is_set)
-            if not text:
-                raise providers.AIGenerationError(
-                    f"{provider.label} returned no answer — try again, or another model.")
-            push("token", text)
-            if body.provider_id == "copilot":
-                try:
-                    after = _fetch_quota("copilot")
-                    push("credits", {"delta": _quota_delta(before, after), "quota": after})
-                except providers.AIError:
-                    pass
-            push("done", text)
+            push("done", run_turn(state, body, push, stop.is_set))
         except providers.AIStopped:
             push("error", "Stopped.")
         except Exception as e:  # noqa: BLE001 — surface to the stream as an error event

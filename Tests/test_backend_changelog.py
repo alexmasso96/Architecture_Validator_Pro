@@ -145,3 +145,45 @@ def test_release_diff_job_feeds_changelog():
             diff = c.get("/api/changelog/diff?file=" + cl["files"][0]["file_path"],
                          headers=AUTH).json()
             assert diff["old"] and diff["new"]
+
+
+# -- the AI summary --------------------------------------------------------
+def test_the_ai_summary_is_written_kept_and_tied_to_its_diff(seeded_path, tmp_path, monkeypatch):
+    from Application_Logic import Logic_AI_Providers as providers
+    from Application_Logic import Logic_Change_Log_Tab as cl
+    monkeypatch.setenv("ARCHVALIDATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(providers, "context_window", lambda *a, **k: 32768)
+    seen = {}
+
+    def model(provider_id, model, messages, tools, system_prompt="", on_usage=None, **kw):
+        seen.update(text=messages[0]["content"], tools={t.name for t in tools}, system=system_prompt)
+        on_usage({"input_tokens": 1000, "output_tokens": 50})
+        return "## Summary\nold_v became new_v."
+    monkeypatch.setattr(providers, "generate_with_tools", model)
+    with TestClient(create_app(token=TOKEN)) as c:
+        c.post("/api/project/open", json={"path": seeded_path, "mode": "exclusive"}, headers=AUTH)
+        r = c.post("/api/jobs/summarize_changes", json={"provider_id": "ollama", "model": "m"}, headers=AUTH)
+        assert r.status_code == 202, r.text
+        deadline = time.monotonic() + 10
+        while (j := c.get(f"/api/jobs/{r.json()['job_id']}", headers=AUTH).json())["status"] in ("queued", "running"):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert j["status"] == "done", j
+        assert "'Arch_A', release 'R1'" in seen["text"]
+        assert "- src/a.c (modified, +1 -1)" in seen["text"] and "+int new_v;" in seen["text"]
+        d = c.get("/api/changelog", headers=AUTH).json()
+        assert d["ai_change_log"].endswith("old_v became new_v.") and d["ai_model"] == "m"
+        db = c.app.state.app_state.db if hasattr(c.app.state, "app_state") else None
+        if db is not None:
+            assert cl.read_change_log(db, d["model_id"], "another diff") == {}
+
+
+def test_a_huge_diff_doesnt_push_out_the_others():
+    from Application_Logic.Logic_Change_Log_Tab import build_changelog_prompt
+    diffs = [{"file_path": "Rte.c", "status": "modified", "unified_diff": "+x\n" * 50_000},
+             {"file_path": "b.c", "status": "modified", "unified_diff": "+int b;\n"},
+             {"file_path": "c.c", "status": "deleted", "unified_diff": "-int c;\n"}]
+    text = build_changelog_prompt(diffs, "M", 1000, can_look_up=True)
+    assert "+int b;" in text and "-int c;" in text and len(text) < 2000
+    assert "Rte.c (modified, +50000 -0) — diff not included" in text and "get_diff" in text
+    assert "wasn't reviewed" in build_changelog_prompt(diffs, "M", 1000)

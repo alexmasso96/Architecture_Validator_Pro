@@ -31,8 +31,8 @@ BUILDER_VERSION = "3.0"
 KIND_MODEL = "model"
 KIND_PROJECT = "project"
 
-TOOLS_HINT = ("For anything not shown, use get_function(name), get_call_graph(name), "
-              "search_code(text) or read_file(path).")
+TOOLS_HINT = ("For anything not shown: find_symbols(plain words) finds names, "
+              "get_function(names) shows their code, find_references(name) who uses them.")
 _SHORT_TYPES = {"uint8_t": "u8", "uint16_t": "u16", "uint32_t": "u32", "uint64_t": "u64",
                 "int8_t": "s8", "int16_t": "s16", "int32_t": "s32", "int64_t": "s64"}
 _KEPT_FIELDS = ("calls", "file", "line_start", "signature", "reads_vars", "writes_vars",
@@ -48,6 +48,42 @@ def _root(var: str) -> str:
     for sep in (".", "[", "->"):
         var = var.split(sep)[0]
     return var
+
+
+def extract_ports(db, layout, model_id: int) -> list[dict]:
+    """A model's ports for its map, deduped: the port's name, the function and
+    variable its row matched (a Function Search match wins over the Port Search
+    one), and its direction when a column gives it. The operations column is the
+    fallback for the function."""
+    from Application_Logic.Logic_CallTree_Test import cell_text, parse_match
+
+    names = [c[0] for c in layout]
+    def first(kind):
+        return next((c[0] for c in layout if c[1] == kind), None)
+
+    def match_of(col):
+        i = names.index(col) if col in names else -1
+        return names[i + 1] if 0 <= i < len(names) - 1 else None
+
+    port_col, func_col, var_col = first("Port Search"), first("Function Search"), first("Variable Search")
+    ops_col = db.get_meta("operations_column_name")
+    dir_col = next((n for n in names if "direction" in n.lower()), None)
+    ports, seen = [], set()
+    for r in db.get_model_rows(model_id):
+        name = cell_text(r.get(port_col)) if port_col else ""
+        if not name:
+            continue
+        op = cell_text(r.get(ops_col)) if ops_col else ""
+        fn = next((parse_match(cell_text(r.get(match_of(c)))) for c in (func_col, port_col)
+                   if c and match_of(c) and cell_text(r.get(match_of(c)))), "") or op
+        var = parse_match(cell_text(r.get(match_of(var_col)))) if var_col and match_of(var_col) else ""
+        key = (name, fn, var)
+        if key in seen:
+            continue
+        seen.add(key)
+        ports.append({"name": name, "operation": op, "function": fn, "variable": var,
+                      "direction": cell_text(r.get(dir_col)) if dir_col else ""})
+    return ports
 
 
 # ---------------------------------------------------------------------------

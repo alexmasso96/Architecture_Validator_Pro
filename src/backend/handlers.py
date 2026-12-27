@@ -20,6 +20,7 @@ from typing import Callable
 
 from Application_Logic.Logic_Change_Log_Tab import run_release_diff
 from Application_Logic.Logic_Code_Map_Tab import build_code_map_job
+from Application_Logic.Logic_Project_Map import extract_ports
 
 from .jobs import JobManager
 from .state import AppState, ProjectError
@@ -28,6 +29,7 @@ from .state import AppState, ProjectError
 def register_handlers(jobs: JobManager, state: AppState) -> None:
     jobs.register("_demo", _demo_handler)
     jobs.register("release_diff", _make_release_diff(state))
+    jobs.register("summarize_changes", _make_summarize_changes(state))
     jobs.register("build_code_map", _make_build_code_map(state))
     jobs.register("fuzzy_rematch", _make_fuzzy_rematch(state))
     jobs.register("build_mind_map", _make_build_mind_map(state))
@@ -36,11 +38,14 @@ def register_handlers(jobs: JobManager, state: AppState) -> None:
     jobs.register("import_symbols", _make_import_symbols(state))
     jobs.register("import_source", _make_import_source(state))
     jobs.register("import_objects", _make_import_objects(state))
+    jobs.register("compare_integrated", _make_compare_integrated(state))
     jobs.register("run_calltree_tests", _make_run_calltree_tests(state))
     jobs.register("test_build_run", _make_test_build_run(state))
     jobs.register("mapped_switch", _make_mapped_switch(state))
     jobs.register("share_project", _make_share_project(state))
     jobs.register("update_download", _update_download)
+    from .ai_queue import make_handler
+    jobs.register("ai_queue", make_handler(state, jobs))
     jobs.register("target_test_run", _make_target_test_run(state))
     jobs.register("target_test_debug", _make_target_test_debug(state))
 
@@ -73,42 +78,6 @@ def _resolve_model_ids(state: AppState, params: dict, wdb) -> list[int]:
     if mid is None:
         raise ProjectError("No active model and no model_ids given.")
     return [mid]
-
-
-def _extract_ports(wdb, layout, model_id: int) -> list[dict]:
-    """A model's ports for its map, deduped: the port's name, the function and
-    variable its row matched (a Function Search match wins over the Port Search
-    one), and its direction when a column gives it. The operations column is the
-    fallback for the function."""
-    from Application_Logic.Logic_CallTree_Test import cell_text, parse_match
-
-    names = [c[0] for c in layout]
-    def first(kind):
-        return next((c[0] for c in layout if c[1] == kind), None)
-
-    def match_of(col):
-        i = names.index(col) if col in names else -1
-        return names[i + 1] if 0 <= i < len(names) - 1 else None
-
-    port_col, func_col, var_col = first("Port Search"), first("Function Search"), first("Variable Search")
-    ops_col = wdb.get_meta("operations_column_name")
-    dir_col = next((n for n in names if "direction" in n.lower()), None)
-    ports, seen = [], set()
-    for r in wdb.get_model_rows(model_id):
-        name = cell_text(r.get(port_col)) if port_col else ""
-        if not name:
-            continue
-        op = cell_text(r.get(ops_col)) if ops_col else ""
-        fn = next((parse_match(cell_text(r.get(match_of(c)))) for c in (func_col, port_col)
-                   if c and match_of(c) and cell_text(r.get(match_of(c)))), "") or op
-        var = parse_match(cell_text(r.get(match_of(var_col)))) if var_col and match_of(var_col) else ""
-        key = (name, fn, var)
-        if key in seen:
-            continue
-        seen.add(key)
-        ports.append({"name": name, "operation": op, "function": fn, "variable": var,
-                      "direction": cell_text(r.get(dir_col)) if dir_col else ""})
-    return ports
 
 
 # ----------------------------------------------------------------------
@@ -308,7 +277,7 @@ def _make_build_mind_map(state: AppState):
             layout = wdb.load_column_layout()
             names = {m["id"]: m["name"] for m in wdb.get_all_models()}
             model_ids = _resolve_model_ids(state, params, wdb)
-            ports = {mid: _extract_ports(wdb, layout, mid) for mid in names}
+            ports = {mid: extract_ports(wdb, layout, mid) for mid in names}
             mm_jobs = [(mid, names.get(mid, str(mid)), ports.get(mid, []), reqs)
                        for mid in model_ids]
             # The project map is rebuilt with every run, from every model's ports.
@@ -325,6 +294,108 @@ def _make_build_mind_map(state: AppState):
 # generate_tests — AI low-level test generation from an HLT design file.
 # Network + writes <Model>_LowLevel.md.
 # ----------------------------------------------------------------------
+def _code_agent(db, provider_id: str, model: str, arch_model: str, release_id, source,
+                diff_hash: str = ""):
+    """The code tools and the mind map for generating one architecture model's
+    tests. The model is the one the design file names; for a file that names
+    none of the project's, the whole project's map."""
+    from Application_Logic import Logic_AI_Context as ctx
+    from Application_Logic import Logic_AI_Providers as providers
+    from Application_Logic import Logic_AI_Tools as ai_tools
+    from Application_Logic.Logic_AI_Generation import CodeAgent
+
+    window = providers.context_window(provider_id, model, starting=True)
+    options = {"num_ctx": window} if provider_id == "ollama" else {}
+    wanted = (arch_model or "").strip().lower()
+    mid = next((m["id"] for m in db.get_all_models()
+                if not m.get("is_deleted") and m["name"].strip().lower() == wanted), None)
+    if source is None and not db.has_release_code_map(release_id):
+        return CodeAgent(window=window, options=options)
+    own = db.get_model_mindmap(mid, release_id=release_id) if mid is not None else None
+    mind_map = own or db.get_project_map(release_id)
+    tools = ai_tools.offered_tools(ai_tools.default_tools(), db, source is not None,
+                                   bool(own) or mid is None, mid, diff_hash)
+    executor = ai_tools.ToolExecutor(None, db=db, model_id=mid if mid is not None else -1,
+                                     diff_hash=diff_hash,
+                                     provider=source, release_id=release_id,
+                                     window_tokens=window)
+    return CodeAgent(tools=tools, executor=executor, window=window, options=options,
+                     mind_map=ctx.mind_map_to_text(mind_map) if mind_map else "")
+
+
+# ----------------------------------------------------------------------
+# summarize_changes — the Change Log's AI summary: the model gets the diffs that
+# fit and reads the rest, and the code around them, with its tools.
+# ----------------------------------------------------------------------
+def _make_summarize_changes(state: AppState):
+    def handler(params: dict, progress: Callable[..., None], cancel: threading.Event):
+        from Application_Logic import Logic_AI_Providers as providers
+        from Application_Logic import Logic_AI_Tools as ai_tools
+        from Application_Logic import Logic_Change_Log_Tab as cl
+        from Application_Logic.Logic_AI_Generation import describe_call, usage_text
+        from Application_Logic.Logic_Source_Store import release_source_provider
+        state.require_edit()
+        provider_id, model = params.get("provider_id"), params.get("model")
+        model_id = params.get("model_id")
+        if model_id is None:
+            model_id = state.require_arch().active_model_id
+        if not (provider_id and model) or model_id is None:
+            raise ProjectError("provider_id, model and an architecture model are required.")
+        with _worker_db(state) as wdb:
+            diff_hash = (wdb.get_model_mindmap_meta(model_id) or {}).get("diff_hash")
+            diffs = wdb.get_code_diffs(model_id, diff_hash) if diff_hash else []
+            if not diffs:
+                raise ProjectError("Compute the release diff first.")
+            name = next((m["name"] for m in wdb.get_all_models() if m["id"] == model_id), "")
+            rid = wdb.get_active_release_id()
+            release = next((r["name"] for r in wdb.get_all_releases() if r["id"] == rid), "")
+            agent = _code_agent(wdb, provider_id, model, name, rid,
+                                release_source_provider(wdb, rid), diff_hash)
+            # A third of the window for diffs; code has about 3 characters a token.
+            room = max(cl.MAX_PROMPT_DIFF_LEN, (agent.window or 0))
+            names = {t.name for t in agent.tools}
+            system = cl.CHANGE_LOG_RULES
+            if agent.tools:
+                system += "\n\n# LOOKING THINGS UP\n" + ai_tools.lookup_rules(names)
+            usage: dict = {}
+
+            def on_usage(u):
+                for k, v in u.items():
+                    usage[k] = usage.get(k, 0) + v
+            progress(f"Reading {len(diffs)} changed file(s)…")
+            text = providers.generate_with_tools(
+                provider_id, model,
+                [{"role": "user", "content": cl.build_changelog_prompt(
+                    diffs, name, room, "get_diff" in names, release)}],
+                agent.tools, tool_executor=agent.executor.execute if agent.executor
+                else (lambda n, a: "(no tools)"),
+                system_prompt=system, options=agent.options, stop_check=cancel.is_set,
+                on_tool_call=lambda n, a: progress(describe_call(n, a)), on_usage=on_usage,
+                context_window=agent.window,
+                on_context_freed=getattr(agent.executor, "forget", None))
+            if not (text or "").strip():
+                raise providers.AIGenerationError("The model returned no summary.")
+            cl.save_change_log(wdb, model_id, diff_hash, text.strip(), model, wdb._now_iso())
+        state.bus.publish("db-changed", {"reason": "change-log-written"})
+        return {"model_id": model_id, "usage": usage, "used": usage_text(usage) if usage else ""}
+    return handler
+
+
+def _find_cases(cases: list, wanted: list) -> dict:
+    """``{case id: the id asked for}``. An id is the case's place and title, so
+    after an edit of the file it's found by a title that only one case has."""
+    now = {c["id"] for c in cases}
+    titles: dict = {}
+    for c in cases:
+        titles.setdefault(c["id"].partition(":")[2], []).append(c["id"])
+    out = {w: w for w in wanted if w in now}
+    for w in wanted:
+        found = titles.get(str(w).partition(":")[2], [])
+        if w not in now and len(found) == 1 and found[0] not in out:
+            out[found[0]] = w
+    return out
+
+
 def _make_generate_tests(state: AppState):
     def handler(params: dict, progress: Callable[..., None], cancel: threading.Event):
         from Application_Logic import Logic_AI_Context as ctx
@@ -341,11 +412,14 @@ def _make_generate_tests(state: AppState):
         parsed = ctx.parse_hlt_file(hlt_path)
         cases = parsed["test_cases"]
         wanted = params.get("test_case_ids")
+        asked = {c["id"]: c["id"] for c in cases}            # case id now -> id asked for
         if wanted is not None:
-            wanted = set(wanted)
-            cases = [c for c in cases if c["id"] in wanted]
+            asked = _find_cases(cases, wanted)
+            cases = [c for c in cases if c["id"] in asked]
         if not cases:
-            raise ProjectError("No test cases selected.")
+            raise ProjectError("None of the selected test cases is in the design file any more."
+                               if wanted else "No test cases selected.")
+        done: list = []
 
         with _worker_db(state) as wdb:
             rules = ctx.get_rules(wdb)
@@ -354,15 +428,16 @@ def _make_generate_tests(state: AppState):
             if rid is None:
                 rid = wdb.get_active_release_id()
             source = release_source_provider(wdb, rid) if rid is not None else None
-            output_dir = ctx.hlt_output_dir(project_path)
-            path = run_generation_job(
-                provider_id, model, rules, prompt, source, output_dir,
+            result = run_generation_job(
+                provider_id, model, rules, prompt, ctx.hlt_output_dir(project_path),
                 parsed["model_name"], parsed["title"], cases,
-                progress_cb=progress,
-                case_done_cb=lambda tc_id, _t: progress(f"Generated {tc_id}"),
-                stop_check=cancel.is_set,
-            )
-        return {"output_path": path, "cases": len(cases)}
+                agent=_code_agent(wdb, provider_id, model, parsed["model_name"], rid, source),
+                all_cases=parsed["test_cases"], progress_cb=progress,
+                case_done_cb=lambda tc_id, text: done.append(asked[tc_id]),
+                usage_cb=params.get("usage_cb") or (lambda usage: None),
+                case_over_cb=params.get("case_over_cb") or (lambda: None),
+                stop_check=cancel.is_set)
+        return {**result, "done_ids": done, "found_ids": [asked[c["id"]] for c in cases]}
     return handler
 
 
@@ -527,97 +602,100 @@ def _make_import_source(state: AppState):
 # ----------------------------------------------------------------------
 def _make_import_objects(state: AppState):
     def handler(params: dict, progress: Callable[..., None], cancel: threading.Event):
-        import fnmatch
-        import hashlib
-        import json as _json
         from pathlib import Path
 
+        from Application_Logic import Logic_Object_Import as oi
         from core import elf_parser as ep
 
         state.require_edit()
         release_id = params.get("release_id")
         obj_dir = params.get("obj_dir")
-        include_glob = params.get("include_glob") or "**/*.o"
-        exclude_globs = [g.strip() for g in
-                         (params.get("exclude_globs") or "").split(",") if g.strip()]
+        include_glob = params.get("include_glob") or ""
+        exclude_globs = params.get("exclude_globs") or ""
         if release_id is None or not obj_dir:
             raise ProjectError("release_id and obj_dir are required.")
         if not ep.RUST_PARSER_AVAILABLE:
             raise ProjectError(
                 "Object enrichment needs the native Rust parser "
                 "(rust_elf_parser), which is not available in this build.")
-        import rust_elf_parser
-
         root = Path(obj_dir)
         if not root.is_dir():
             raise ProjectError(f"Not a folder: {obj_dir}")
 
         progress("Scanning object folder…")
-        paths = sorted(p for p in root.glob(include_glob) if p.is_file())
-        paths = [p for p in paths
-                 if not any(fnmatch.fnmatch(str(p.relative_to(root)), g)
-                            for g in exclude_globs)]
+        paths = oi.find_objects(root, include_glob, exclude_globs)
         if not paths:
             raise ProjectError(
-                f"No object files matched {include_glob!r} under {obj_dir}.")
-
-        objects, edges, inlined, data_refs = [], [], [], []
-        for idx, p in enumerate(paths, 1):
-            if cancel.is_set():
-                raise ProjectError("Import cancelled.")
-            rel = str(p.relative_to(root))
-            progress(f"Parsing {rel} ({idx}/{len(paths)})")
-            # One read per file (EDR-friendly): hash the bytes we read and
-            # hand the parser the same path right after (its mmap is the
-            # second and last file access).
-            try:
-                content = p.read_bytes()
-                content_hash = hashlib.md5(content).hexdigest()
-                del content
-                data = _json.loads(rust_elf_parser.parse_elf(str(p)))
-                # Renesas-style "_name" symbols → plain C names, so the edges
-                # line up with the code map and the ELF's normalized names.
-                ep.normalize_native_output(data)
-            except ValueError as e:
-                status = ("lto" if "LTO object" in str(e)
-                          else f"error: {str(e)[:200]}")
-                objects.append((rel, "", "", status))
-                continue
-            except Exception as e:
-                objects.append((rel, "", "", f"error: {str(e)[:200]}"))
-                continue
-
-            cu = data.get("cu_files") or [""]
-            objects.append((rel, cu[0], content_hash, "ok"))
-            for e in data.get("call_edges") or []:
-                edges.append((e["from"], e["to"], rel))
-            for r in data.get("data_refs") or []:
-                data_refs.append((r["from"], r["to"], rel))
-            for i in data.get("inlined_functions") or []:
-                inlined.append((i["name"], i["caller"], rel))
-
-        # Synthetic dataset hash: order-independent over per-file hashes, so
-        # re-import detection works without re-parsing.
-        lines = sorted(f"{o[0]}:{o[2]}" for o in objects)
-        dataset_hash = hashlib.md5("\n".join(lines).encode()).hexdigest()
+                f"No object files matched {include_glob!r} under {obj_dir}." if include_glob
+                else f"No .o or .obj files under {obj_dir}.")
 
         with _worker_db(state) as wdb:
+            files = wdb.get_release_symbol_files(release_id)
+            known = set()
+            for f in files:
+                known.update(wdb.get_function_names(f["elf_hash"]))
+            try:
+                imp = oi.read_objects(root, paths, known, progress, cancel.is_set)
+            except InterruptedError as e:
+                raise ProjectError(str(e)) from e
+
             progress("Writing object dataset…")
-            wdb.save_release_object_config(
-                release_id, str(root), include_glob,
-                params.get("exclude_globs") or "")
-            wdb.replace_release_objects(
-                release_id, objects, edges, inlined, dataset_hash, data_refs)
+            wdb.save_release_object_config(release_id, str(root), include_glob or oi.DEFAULT_PATTERN,
+                                           exclude_globs)
+            from Application_Logic.Logic_Code_Map_Tab import map_lock
+            with map_lock:
+                wdb.replace_release_objects(release_id, imp.objects, imp.edges, imp.inlined,
+                                            imp.dataset_hash, imp.data_refs)
+                wdb.set_meta(f"{oi.VERSION_KEY}:{release_id}", oi.VERSION)
+                code_map = wdb.get_release_code_map(release_id)
+                match = oi.match_with_code_map(imp.pairs(), code_map)
+                image = None
+                if code_map and code_map.get("functions"):
+                    # The map that is already built shows the links at once.
+                    from Application_Logic.Logic_Code_Map import verify_calls
+                    progress("Adding the links to the Code Map…")
+                    verify_calls(code_map, imp.pairs(),
+                                 address_refs={(r[0], r[1]) for r in imp.data_refs})
+                    image = sum(len(f.get("image_calls") or ())
+                                for f in code_map["functions"].values())
+                    wdb.save_release_code_map(json.dumps(code_map), release_id=release_id)
+            text = oi.report(str(root), imp, match, image or None)
+            wdb.set_meta(f"{oi.REPORT_KEY}:{release_id}", text)
             wdb.commit()
 
         state.bus.publish("db-changed",
                           {"reason": "objects-imported", "release_id": release_id})
-        ok = sum(1 for o in objects if o[3] == "ok")
+        ok = sum(1 for o in imp.objects if o[3] == "ok")
         return {"release_id": release_id, "objects": ok,
-                "failed": len(objects) - ok,
-                "edges": len({(e[0], e[1]) for e in edges}),
-                "data_refs": len({(r[0], r[1]) for r in data_refs}),
-                "inlined": len(set(inlined)), "dataset_hash": dataset_hash}
+                "failed": len(imp.objects) - ok,
+                "edges": len({(e[0], e[1]) for e in imp.edges}),
+                "data_refs": len({(r[0], r[1]) for r in imp.data_refs}),
+                "inlined": len(set(imp.inlined)), "dataset_hash": imp.dataset_hash,
+                "matched": match["matched"], "advice": oi.advice(imp, match),
+                "has_code_map": bool(code_map)}
+    return handler
+
+
+# ----------------------------------------------------------------------
+# compare_integrated — the test code someone wrote into a copy of the project,
+# as hooks. Only compares; the user reviews the plan before it's stored.
+# ----------------------------------------------------------------------
+def _make_compare_integrated(state: AppState):
+    def handler(params: dict, progress: Callable[..., None], cancel: threading.Event):
+        from Application_Logic import Logic_Hook_Import as hook_import
+        with _worker_db(state) as wdb:
+            try:
+                plan = hook_import.build(
+                    wdb, params["release_id"], params["test_project_id"], params["folder"],
+                    params.get("original_folder") or "", params.get("project_folder") or "",
+                    progress, cancel.is_set)
+            except (ValueError, InterruptedError) as e:
+                raise ProjectError(str(e)) from e
+            plan.originals = {p: r() for p, r in plan.originals.items()
+                              if p in plan.plans}     # the readers' connection closes here
+        plan.db_path = params["db_path"]
+        state.hook_plan = plan
+        return plan.summary()
     return handler
 
 
@@ -660,9 +738,8 @@ def _make_run_calltree_tests(state: AppState):
                                    if t == "PortStateColumn"), None)
             object_pairs = None
             if wdb.has_release_objects(binding["release_id"]):
-                object_pairs = set(wdb.get_release_object_edges(binding["release_id"]))
-                for inl in wdb.get_release_inlined_functions(binding["release_id"]):
-                    object_pairs.add((inl["caller"], inl["name"]))
+                from Application_Logic.Logic_Object_Import import object_links
+                object_pairs = object_links(wdb, binding["release_id"])[0]
             model_ids = _resolve_model_ids(state, params, wdb)
             names = {m.id: m.name for m in state.require_arch().models}
             # A variable column checks parameter ports: it starts from the
@@ -672,10 +749,11 @@ def _make_run_calltree_tests(state: AppState):
                 hashes = [f["elf_hash"] for f in
                           wdb.get_release_symbol_files(binding["release_id"])]
                 variables = set(wdb.get_variable_names(hashes)) if hashes else set()
-                # Extern data is an undefined target, so it sits with the call edges.
+                # In objects an older version read, extern data sits with the calls.
                 data_refs = wdb.get_release_object_data_refs(binding["release_id"])
                 if data_refs:
-                    data_refs |= {p for p in object_pairs or () if p[1] in variables}
+                    data_refs |= {p for p in wdb.get_release_object_edges(binding["release_id"])
+                                  if p[1] in variables}
                 variable_test.update(
                     search_col=rep.port_name_column(layout, binding["match_col"]),
                     min_score=params.get("min_variable_score", ct.DEFAULT_VARIABLE_SCORE),

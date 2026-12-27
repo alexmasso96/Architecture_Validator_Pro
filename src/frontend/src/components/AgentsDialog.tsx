@@ -11,10 +11,13 @@ import { FolderPicker } from "./FolderPicker";
 // reads a checkout's .github folder; Export writes the same files back.
 
 const TOOL_LABELS: Record<string, string> = {
+  find_symbols: "Find symbols by meaning",
+  find_references: "Find uses of a name",
+  get_ports: "Architecture ports",
   read_file: "Read files",
   list_files: "List files",
   search_code: "Search the code",
-  get_function: "Function details",
+  get_function: "Function code and details",
   get_call_graph: "Call graph",
   get_mind_map: "Mind map",
   get_requirements: "Requirements",

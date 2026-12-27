@@ -1,7 +1,7 @@
 """
 #2E Phase 2 — consumer refactor parity.
 
-Proves the refactored consumers (build_index, diff_source_folders, build_source_context,
+Proves the refactored consumers (build_index, diff_source_folders,
 hash_source_tree) produce identical results whether the source comes from a filesystem
 folder or from the DB release store — i.e. AI features work unchanged off DB source.
 """
@@ -82,21 +82,6 @@ def test_diff_parity_fs_vs_db():
             DbReleaseSourceProvider(db, rels["cur"]),
             DbReleaseSourceProvider(db, rels["prev"]))}
         assert fs == dbd == {"src/a.c": "modified", "src/b.c": "added"}
-        db.close()
-
-
-def test_build_source_context_parity():
-    with tempfile.TemporaryDirectory() as tmp:
-        root = os.path.join(tmp, "code")
-        os.makedirs(root)
-        _tree(root)
-        db, rid = _db_with_source(tmp, root)
-
-        kw = ["Door", "Init"]
-        fs_ctx = ctx.build_source_context(root, kw)
-        db_ctx = ctx.build_source_context(DbReleaseSourceProvider(db, rid), kw)
-        # Same files surfaced (both reference door.c).
-        assert ("door.c" in fs_ctx) == ("door.c" in db_ctx) is True
         db.close()
 
 

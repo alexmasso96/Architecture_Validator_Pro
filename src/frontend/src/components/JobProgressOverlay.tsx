@@ -6,6 +6,7 @@ const JOB_NAMES: Record<string, string> = {
   fuzzy_rematch: "Fuzzy Re-match",
   import_symbols: "Importing Symbols",
   import_source: "Importing Source",
+  summarize_changes: "Writing the AI Summary",
   share_project: "Sharing Project",
   sync: "Shared Project",
   target_test_run: "Running Target Tests",

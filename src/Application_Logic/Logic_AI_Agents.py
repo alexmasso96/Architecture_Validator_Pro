@@ -28,19 +28,21 @@ META_AGENTS = "ai_agents"
 META_INSTRUCTIONS = "ai_instructions"
 
 # The read-only chat tools (Logic_AI_Tools.default_tools) by name.
-ALL_TOOLS = ("read_file", "list_files", "search_code", "get_mind_map",
-             "get_requirements", "get_diff", "get_function", "get_call_graph")
+ALL_TOOLS = ("find_symbols", "get_function", "find_references", "get_call_graph",
+             "get_ports", "search_code", "read_file", "list_files", "get_mind_map",
+             "get_requirements", "get_diff")
 
 # VS Code tool names (and tool sets) mapped onto ours, so an imported
 # .agent.md keeps the spirit of its tool list. Unknown names are ignored.
 _VSCODE_TOOLS = {
-    "codebase": ("search_code", "list_files", "read_file", "get_function", "get_call_graph"),
-    "search": ("search_code", "list_files"),
+    "codebase": ("find_symbols", "get_function", "find_references", "get_call_graph",
+                 "get_ports", "search_code", "read_file", "list_files"),
+    "search": ("find_symbols", "search_code", "list_files"),
     "textsearch": ("search_code",),
     "filesearch": ("list_files",),
     "readfile": ("read_file",),
     "read": ("read_file", "list_files"),
-    "usages": ("get_call_graph", "get_function"),
+    "usages": ("find_references", "get_call_graph", "get_function"),
     "findtestfiles": ("list_files",),
     "changes": ("get_diff",),
     "problems": (),

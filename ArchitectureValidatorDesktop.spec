@@ -93,6 +93,17 @@ hiddenimports += collect_submodules('webview')
 # The Sync Worker's tray icon: pystray picks its platform backend at runtime.
 hiddenimports += collect_submodules('pystray')
 
+# winIDEA's SDK (isystem.connect) is loaded from the user's winIDEA folder at run
+# time, so nothing here shows which standard modules it needs. A frozen app only
+# has the ones it was built with: include them all, less the big ones for GUIs,
+# tests and packaging.
+import importlib.util
+_NOT_NEEDED = {'tkinter', 'turtle', 'turtledemo', 'idlelib', 'test', 'ensurepip', 'venv',
+               'antigravity', 'this', '__main__', '_testcapi'}
+hiddenimports += sorted(m for m in sys.stdlib_module_names
+                        if m not in _NOT_NEEDED and not m.startswith(('_test', '_xx', '_tk'))
+                        and importlib.util.find_spec(m) is not None)
+
 # Windows: pywebview's default backend is winforms, which imports `clr`
 # (pythonnet) and bootstraps the .NET runtime through `clr_loader`. PyInstaller's
 # automatic analysis does NOT reliably bundle pythonnet's managed assembly

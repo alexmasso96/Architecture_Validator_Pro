@@ -30,11 +30,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
+import urllib3
 
 from . import Logic_AI_Credentials as creds
 
@@ -134,39 +136,109 @@ def _max_output(options: Optional[Dict]) -> Optional[int]:
     return n if n > 0 else None
 
 
-def parse_usage(data: Dict) -> Dict[str, int]:
-    """{input_tokens, output_tokens} of one raw response, whatever the provider
-    (OpenAI/Copilot/vLLM chat, Responses API, Anthropic, Gemini, Ollama). Missing
-    counts are 0; an unknown shape gives {}."""
+def _count(v) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0
+
+
+def parse_usage(data: Dict) -> Dict[str, float]:
+    """The usage of one raw response, whatever the provider (OpenAI/Copilot/vLLM
+    chat, Responses API, Anthropic, Gemini, Ollama):
+
+    * ``input_tokens`` — the whole prompt, cached part included
+    * ``output_tokens``
+    * ``cached_tokens`` — the part of the prompt read from the provider's cache,
+      which costs a fraction of new input (left out when 0)
+    * ``cache_write_tokens`` — the part written to it (Anthropic; left out when 0)
+    * ``credits`` — what Copilot charged for this request, when it says so
+
+    An unknown shape gives {}."""
     if not isinstance(data, dict):
         return {}
+    out: Dict[str, float] = {}
+    cached = written = 0
     u = data.get("usage")
+    g = data.get("usageMetadata")
     if isinstance(u, dict) and u:
         if "prompt_tokens" in u or "completion_tokens" in u:
-            return {"input_tokens": int(u.get("prompt_tokens") or 0),
-                    "output_tokens": int(u.get("completion_tokens") or 0)}
-        # Anthropic counts cached prompt tokens apart from input_tokens.
-        inp = (int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
-               + int(u.get("cache_creation_input_tokens") or 0))
-        return {"input_tokens": inp, "output_tokens": int(u.get("output_tokens") or 0)}
-    g = data.get("usageMetadata")
-    if isinstance(g, dict):
-        return {"input_tokens": int(g.get("promptTokenCount") or 0),
-                "output_tokens": int(g.get("candidatesTokenCount") or 0)
-                + int(g.get("thoughtsTokenCount") or 0)}
-    if "prompt_eval_count" in data or "eval_count" in data:
-        return {"input_tokens": int(data.get("prompt_eval_count") or 0),
-                "output_tokens": int(data.get("eval_count") or 0)}
-    return {}
+            cached = _count((u.get("prompt_tokens_details") or {}).get("cached_tokens"))
+            out = {"input_tokens": _count(u.get("prompt_tokens")),
+                   "output_tokens": _count(u.get("completion_tokens"))}
+        elif "input_tokens_details" in u:
+            # Responses API: the cached tokens are part of input_tokens.
+            cached = _count((u.get("input_tokens_details") or {}).get("cached_tokens"))
+            out = {"input_tokens": _count(u.get("input_tokens")),
+                   "output_tokens": _count(u.get("output_tokens"))}
+        else:
+            # Anthropic counts cached prompt tokens apart from input_tokens.
+            cached = _count(u.get("cache_read_input_tokens"))
+            written = _count(u.get("cache_creation_input_tokens"))
+            out = {"input_tokens": _count(u.get("input_tokens")) + cached + written,
+                   "output_tokens": _count(u.get("output_tokens"))}
+    elif isinstance(g, dict):
+        cached = _count(g.get("cachedContentTokenCount"))
+        out = {"input_tokens": _count(g.get("promptTokenCount")),
+               "output_tokens": _count(g.get("candidatesTokenCount"))
+               + _count(g.get("thoughtsTokenCount"))}
+    elif "prompt_eval_count" in data or "eval_count" in data:
+        cached = _count(data.get("prompt_eval_cached_count"))
+        out = {"input_tokens": _count(data.get("prompt_eval_count")),
+               "output_tokens": _count(data.get("eval_count"))}
+    if cached:
+        out["cached_tokens"] = min(cached, int(out["input_tokens"]))
+    if written:
+        out["cache_write_tokens"] = written
+    credits = _copilot_credits(data)
+    if credits is not None:
+        out["credits"] = credits
+    return out
+
+
+def _copilot_credits(data: Dict) -> Optional[float]:
+    """The AI credits Copilot charged for one request: it reports the exact cost
+    as copilot_usage.total_nano_aiu (a billionth of a credit), next to or inside
+    the usage. None when the reply doesn't say."""
+    for holder in (data, data.get("usage"), data.get("response")):
+        cost = holder.get("copilot_usage") if isinstance(holder, dict) else None
+        nano = cost.get("total_nano_aiu") if isinstance(cost, dict) else None
+        if isinstance(nano, (int, float)) and not isinstance(nano, bool) and nano >= 0:
+            return nano / 1_000_000_000
+    return None
+
+
+# C source, JSON and file paths run at about 3 characters a token (4 is English
+# prose), so 4 made the context meter show a third less than the model counted.
+_CHARS_PER_TOKEN = 3
 
 
 def estimate_tokens(value) -> int:
-    """Rough token count (~4 characters a token) of text or of any JSON-able
-    value — for the context meter before a provider reports real usage."""
+    """Rough token count of text or of any JSON-able value — for the context
+    meter before a provider reports real usage. See token_scale()."""
     if value is None:
         return 0
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    return (len(text) + 3) // 4
+    return (len(text) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN
+
+
+# (provider, model) → how many tokens the model really counts per estimated one,
+# learnt from each reply's usage.
+_token_scales: Dict[Tuple[str, str], float] = {}
+
+
+def token_scale(provider_id: str, model: str) -> float:
+    return _token_scales.get((provider_id, model), 1.0)
+
+
+def _learn_token_scale(provider_id: str, model: str, estimated: int, counted: float) -> None:
+    # A short prompt is mostly the chat template, which says little.
+    if estimated >= 500 and counted > 0:
+        _token_scales[(provider_id, model)] = min(2.0, max(0.5, counted / estimated))
+
+
+def _estimate_body(body: Dict) -> int:
+    """Estimated prompt tokens of a request body, in any provider's shape."""
+    return sum(estimate_tokens(body[k]) for k in
+               ("system", "instructions", "systemInstruction", "messages", "input",
+                "contents", "tools") if body.get(k))
 
 
 def _openai_reasoning_model(model: str) -> bool:
@@ -206,7 +278,15 @@ _CLOUD_DISCOVERY_FAIL_TTL = 60.0
 
 _DEFAULT_MAX_TOKENS = 16384
 _DEFAULT_TEMPERATURE = 0.2
-_HTTP_TIMEOUT = 120
+# Seconds to connect, and to wait for a reply. A reasoning model can think for
+# minutes before its first byte, and a self-hosted one may first have to load and
+# then read a long prompt: giving up early threw the whole answer away.
+_CONNECT_TIMEOUT = 15
+_HTTP_TIMEOUT = 300
+_SELF_HOSTED_TIMEOUT = 1800
+# A busy or restarting service: worth asking again.
+_RETRY_STATUS = (429, 500, 502, 503, 504, 529)
+_RETRY_WAITS = (2.0, 6.0)
 
 
 # ---------------------------------------------------------------------------
@@ -225,8 +305,48 @@ class AIGenerationError(AIError):
     """The model request failed or returned no usable content."""
 
 
+class AIContextTooLong(AIGenerationError):
+    """The request is larger than the model's context window."""
+
+
 class AIStopped(AIError):
     """Generation aborted by the caller's stop_check."""
+
+
+def _post_stoppable(stop_check: Optional[Callable[[], bool]], url: str, **kw):
+    """requests.post that gives up as soon as ``stop_check`` says so. A server
+    sends nothing while it loads a model or reads a long prompt, which can take
+    many minutes; the abandoned reply is closed when it does come, which also
+    ends the generation on the server."""
+    if stop_check is None:
+        return requests.post(url, **kw)
+    done = threading.Event()
+    lock = threading.Lock()
+    box: Dict = {}
+
+    def run():
+        try:
+            resp = requests.post(url, **kw)
+        except BaseException as e:  # noqa: BLE001 — raised again by the caller
+            box["error"] = e
+        else:
+            with lock:
+                box["resp"] = resp
+                if box.get("abandoned"):
+                    resp.close()
+        done.set()
+
+    threading.Thread(target=run, name="ai-request", daemon=True).start()
+    while not done.wait(0.2):
+        if stop_check():
+            with lock:
+                box["abandoned"] = True
+                if "resp" in box:
+                    box["resp"].close()
+            raise AIStopped("Stopped.")
+    if "error" in box:
+        raise box["error"]
+    return box["resp"]
 
 
 # A unified message is {"role": "system"|"user"|"assistant", "content": str}.
@@ -330,6 +450,12 @@ class AIProvider:
         to text; providers needing verbatim content blocks (Anthropic) override."""
         return {"role": "assistant", "content": self.parse_response(data)}
 
+    def forbid_tools(self, body: Dict) -> None:
+        """Make a request that must be answered in text. The tool definitions
+        stay where the API allows it: the conversation refers to them, and they
+        are part of the cached prompt."""
+        body.pop("tools", None)
+
     def supports_tools_for(self, model: str) -> bool:
         """Native tool calling for this model (default: the provider's flag)."""
         return bool(self.SUPPORTS_TOOLS)
@@ -373,17 +499,49 @@ class AIProvider:
         """Shared POST + error-handling, returning the raw decoded dict. Used by
         both generate() and the agentic loop (which needs the raw response that
         generate() discards)."""
-        if stop_check and stop_check():
-            raise AIStopped("Stopped before request.")
-        try:
-            resp = requests.post(url, headers=headers, json=body, timeout=_HTTP_TIMEOUT)
-        except requests.RequestException as e:
-            raise AIGenerationError(f"Network error contacting {self.label}: {e}")
+        resp = self._send(url, headers, body, stop_check, timeout=_HTTP_TIMEOUT)
         self._raise_for_status(resp)
         try:
             return resp.json()
         except ValueError:
             raise AIGenerationError(f"{self.label} returned a non-JSON response.")
+
+    def _send(self, url: str, headers: Dict, body: Dict, stop_check: StopCheck,
+              timeout: float, **kw):
+        """POST, asking again when the service is busy or the connection drops
+        before a reply. A timeout isn't repeated: the model was working on it."""
+        def too_slow(e):
+            return AIGenerationError(
+                f"{self.label} didn't answer within {int(timeout // 60)} minutes. Try a "
+                "lower effort, a smaller context or a faster model.")
+
+        for wait in (*_RETRY_WAITS, None):
+            if stop_check and stop_check():
+                raise AIStopped("Stopped before request.")
+            try:
+                resp = _post_stoppable(stop_check, url, headers=headers, json=body,
+                                       timeout=(_CONNECT_TIMEOUT, timeout), **kw)
+            except requests.ReadTimeout as e:
+                raise too_slow(e) from e
+            except requests.ConnectionError as e:
+                # A timeout while the reply is being read comes as this too.
+                if e.args and isinstance(e.args[0], urllib3.exceptions.ReadTimeoutError):
+                    raise too_slow(e) from e
+                if wait is None:
+                    raise AIGenerationError(self._unreachable(e)) from e
+            except requests.RequestException as e:
+                raise AIGenerationError(self._unreachable(e)) from e
+            else:
+                if resp.status_code not in _RETRY_STATUS or wait is None:
+                    return resp
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                if stop_check and stop_check():
+                    raise AIStopped("Stopped before request.")
+                time.sleep(0.2)
+
+    def _unreachable(self, e: Exception) -> str:
+        return f"Network error contacting {self.label}: {e}"
 
     def generate(self, messages: List[Message], model: str,
                  system_prompt: Optional[str] = None,
@@ -405,7 +563,18 @@ class AIProvider:
             )
         if resp.status_code >= 400:
             snippet = (resp.text or "")[:300]
-            raise AIGenerationError(f"{self.label}: HTTP {resp.status_code}. {snippet}")
+            error = AIContextTooLong if _too_long(resp.status_code, resp.text or "") \
+                else AIGenerationError
+            raise error(f"{self.label}: HTTP {resp.status_code}. {snippet}")
+
+
+_TOO_LONG_RE = re.compile(
+    r"context[_ ]length|context window|prompt is too long|prompt_tokens_exceeded|"
+    r"maximum context|exceed context limit|too many tokens|input token count|model_max_prompt_tokens", re.I)
+
+
+def _too_long(status: int, text: str) -> bool:
+    return status in (400, 413, 422) and _TOO_LONG_RE.search(text) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +822,9 @@ class CopilotProvider(AIProvider):
                     body[key] = cap
 
     def _post_and_json(self, url, headers, body, stop_check=None):
+        return _merge_choices(self._post_either_api(url, headers, body, stop_check))
+
+    def _post_either_api(self, url, headers, body, stop_check=None):
         try:
             return super()._post_and_json(url, headers, body, stop_check=stop_check)
         except AIGenerationError as e:
@@ -669,6 +841,8 @@ class CopilotProvider(AIProvider):
             rbody = _responses_body(model, system, convo, body.get("tools"))
             if body.get("reasoning_effort"):
                 rbody["reasoning"] = {"effort": body["reasoning_effort"]}
+            if body.get("tool_choice"):
+                rbody["tool_choice"] = body["tool_choice"]
             return super()._post_and_json(url, headers, rbody, stop_check=stop_check)
 
     def parse_response(self, data):
@@ -681,6 +855,10 @@ class CopilotProvider(AIProvider):
 
     # --- tool calling: OpenAI chat format is the canonical in-conversation
     # shape; _responses_body converts it for the Responses API. ---
+    def forbid_tools(self, body):
+        if body.get("tools"):
+            body["tool_choice"] = "none"
+
     def build_tools_param(self, tools):
         return OpenAIProvider.build_tools_param(self, tools)
 
@@ -763,7 +941,30 @@ class CopilotProvider(AIProvider):
             raise AIAuthError("Copilot refused the quota request — sign in again.")
         if resp.status_code != 200:
             raise AIGenerationError(f"Copilot quota request failed (HTTP {resp.status_code}).")
-        return parse_copilot_quota(resp.json())
+        try:
+            return parse_copilot_quota(resp.json())
+        except ValueError as e:              # e.g. a proxy's sign-in page
+            raise AIGenerationError("Copilot returned an unreadable quota reply.") from e
+
+
+def _merge_choices(data: Dict) -> Dict:
+    """One message out of a reply whose parts came as separate choices: Copilot
+    can return a Claude model's text in the first choice and its tool calls in
+    the next, and reading only the first took "Let me look…" for the answer."""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or len(choices) < 2:
+        return data
+    messages = [c.get("message") for c in choices if isinstance(c, dict)]
+    messages = [m for m in messages if isinstance(m, dict)]
+    if not messages:
+        return data
+    merged = dict(messages[0])
+    merged["content"] = "\n\n".join(m["content"] for m in messages
+                                    if isinstance(m.get("content"), str) and m["content"])
+    calls = [c for m in messages for c in m.get("tool_calls") or []]
+    if calls:
+        merged["tool_calls"] = calls
+    return {**data, "choices": [{**choices[0], "message": merged}]}
 
 
 def parse_copilot_quota(data: Dict) -> Dict:
@@ -776,16 +977,19 @@ def parse_copilot_quota(data: Dict) -> Dict:
         if not isinstance(q, dict):
             continue
         ent = float(q.get("entitlement") or 0)
-        rem = float(q.get("remaining", q.get("quota_remaining", 0)) or 0)
+        # quota_remaining has the fraction that remaining rounds away.
+        exact = q.get("quota_remaining")
+        rem = float((exact if exact is not None else q.get("remaining")) or 0)
         used = q.get("credits_used")
+        over = float(q.get("overage_count") or 0)
         quotas[qid] = {
             "entitlement": ent,
             "remaining": rem,
-            "used": float(used) if isinstance(used, (int, float)) else max(0.0, ent - rem),
+            "used": float(used) if isinstance(used, (int, float)) else max(0.0, ent - rem) + over,
             "unlimited": bool(q.get("unlimited")),
             "percent_remaining": float(q.get("percent_remaining") or 0),
             "has_quota": bool(q.get("has_quota", ent > 0 or q.get("unlimited"))),
-            "overage_count": float(q.get("overage_count") or 0),
+            "overage_count": over,
         }
     if not quotas:
         monthly = data.get("monthly_quotas") or {}
@@ -955,6 +1159,9 @@ class AnthropicProvider(AIProvider):
         body = {
             "model": model,
             "max_tokens": 8192,
+            # Each request of a tool loop repeats the ones before it: cached, that
+            # part costs a tenth. The API moves the cache point along by itself.
+            "cache_control": {"type": "ephemeral"},
             # content may be a string OR a content-block array (tool_use / tool_result).
             "messages": [{"role": m["role"], "content": m.get("content", "")} for m in convo],
         }
@@ -999,6 +1206,10 @@ class AnthropicProvider(AIProvider):
                 out.append(ToolCall(id=b.get("id", ""), name=b.get("name", ""),
                                     input=b.get("input", {}) or {}))
         return out
+
+    def forbid_tools(self, body):
+        if body.get("tools"):
+            body["tool_choice"] = {"type": "none"}
 
     def capture_assistant_turn(self, data):
         # MUST replay the assistant's full content-block array verbatim (text +
@@ -1106,6 +1317,10 @@ class OpenAIProvider(AIProvider):
         except (KeyError, IndexError, TypeError):
             pass
         return out
+
+    def forbid_tools(self, body):
+        if body.get("tools"):
+            body["tool_choice"] = "none"
 
     def capture_assistant_turn(self, data):
         # Replay the assistant message verbatim (carries tool_calls).
@@ -1217,6 +1432,10 @@ class GeminiProvider(AIProvider):
             pass
         return out
 
+    def forbid_tools(self, body):
+        if body.get("tools"):
+            body["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+
     def capture_assistant_turn(self, data):
         try:
             return {"role": "model", "parts": data["candidates"][0]["content"]["parts"]}
@@ -1327,18 +1546,18 @@ class SelfHostedProvider(AIProvider):
         return {"http": "", "https": ""}
 
     # --- network ---
-    def _post_and_json(self, url, headers, body, stop_check=None):
-        if stop_check and stop_check():
-            raise AIStopped("Stopped before request.")
+    def _unreachable(self, e):
+        return f"Cannot reach {self.label} at {self.base_url()}: {e}"
+
+    def _require_configured(self) -> None:
         if not self.is_configured():
             raise AIAuthError(f"{self.label} is not configured — set its base URL "
                               "in Preferences → AI Settings.")
-        try:
-            resp = requests.post(url, headers=headers, json=body,
-                                 timeout=_HTTP_TIMEOUT, proxies=self._proxies())
-        except requests.RequestException as e:
-            raise AIGenerationError(
-                f"Cannot reach {self.label} at {self.base_url()}: {e}")
+
+    def _post_and_json(self, url, headers, body, stop_check=None):
+        self._require_configured()
+        resp = self._send(url, headers, body, stop_check, timeout=_SELF_HOSTED_TIMEOUT,
+                          proxies=self._proxies())
         self._raise_for_status(resp)
         try:
             return resp.json()
@@ -1376,21 +1595,74 @@ class OllamaProvider(SelfHostedProvider):
     id = "ollama"
     label = "Ollama (self-hosted)"
     default_base_url = "http://localhost:11434"
+    # Sent only when the server has no size for the model: Ollama's own default
+    # can be as small as 4096, which cuts the mind map and the tools off.
     DEFAULT_NUM_CTX = 16384
 
-    def num_ctx(self) -> int:
+    def chosen_num_ctx(self) -> Optional[int]:
+        """The context size set in AI Settings, or None to use the server's.
+        Before V3.5.0-beta.3 the settings always saved 16384, chosen or not, so
+        that value alone doesn't count as a choice."""
+        ep = self.endpoint()
         try:
-            n = int(self.endpoint().get("num_ctx") or self.DEFAULT_NUM_CTX)
+            n = int(ep.get("num_ctx") or 0)
         except (TypeError, ValueError):
-            n = self.DEFAULT_NUM_CTX
+            return None
+        if n <= 0 or (n == 16384 and not ep.get("num_ctx_chosen")):
+            return None
         return max(2048, n)
+
+    def resolve_num_ctx(self, model: str, ask: bool = False) -> Tuple[int, str]:
+        """(context size, where it comes from) for a model:
+        "settings" — set in AI Settings; "server" — the model's own num_ctx, or
+        the server's default for models without one; "app" — the server's
+        default is unknown or too small for the agent, so the app's.
+
+        A server's default (OLLAMA_CONTEXT_LENGTH) can only be learnt by loading
+        a model, so that is done with ``ask``, when a chat is about to load it
+        anyway."""
+        show = self._show(model)
+        largest = show.get("context_length") or 1_048_576
+        chosen = self.chosen_num_ctx()
+        if chosen:
+            return min(chosen, largest), "settings"
+        if show.get("num_ctx"):
+            return min(show["num_ctx"], largest), "server"
+        default = self._server_default(model, ask)
+        if default >= min(self.DEFAULT_NUM_CTX, largest):
+            return min(default, largest), "server"
+        return min(self.DEFAULT_NUM_CTX, largest), "app"
+
+    def _server_default(self, model: str, ask: bool) -> int:
+        """The context size the server gives a model when a request names none;
+        0 when not known. What /api/ps shows for a model that is already loaded
+        is no answer: it is mostly the size this app asked for last."""
+        known = self.__dict__.setdefault("_default_cache", {})
+        key = (self.base_url(), model)
+        if key in known or not ask or not self.is_configured():
+            return known.get(key, 0)
+        size = 0
+        try:
+            resp = requests.post(self.base_url() + "/api/generate", headers=self._headers(),
+                                 json={"model": model}, proxies=self._proxies(),
+                                 timeout=(_CONNECT_TIMEOUT, _HTTP_TIMEOUT))
+            if resp.status_code == 200:
+                for m in (self._get_json("/api/ps") or {}).get("models") or []:
+                    if model in (m.get("name"), m.get("model")):
+                        size = _count(m.get("context_length"))
+        except (requests.RequestException, ValueError, AIError):
+            return 0                         # asked again next time
+        known[key] = size
+        return size
 
     def build_request(self, messages, model, system_prompt, tools_param=None):
         system, convo = _split_system(messages, system_prompt)
         msgs = ([{"role": "system", "content": system}] if system else []) + list(convo)
         body = {"model": model, "messages": msgs, "stream": False,
                 "options": {"temperature": _DEFAULT_TEMPERATURE,
-                            "num_ctx": self.num_ctx()}}
+                            "num_ctx": self.resolve_num_ctx(model)[0],
+                            # Without a cap a model stuck in a loop never ends.
+                            "num_predict": _DEFAULT_MAX_TOKENS}}
         if tools_param:
             body["tools"] = tools_param
         return self.base_url() + "/api/chat", self._headers(), body
@@ -1401,21 +1673,88 @@ class OllamaProvider(SelfHostedProvider):
         except AttributeError:
             return ""
 
+    def _post_and_json(self, url, headers, body, stop_check=None):
+        """Streamed, though the answer is returned whole: a slow model then has no
+        time limit once it has started to write, and Stop ends the generation on
+        the server too."""
+        self._require_configured()
+        resp = self._send(url, headers, {**body, "stream": True}, stop_check,
+                          timeout=_SELF_HOSTED_TIMEOUT, proxies=self._proxies(), stream=True)
+        try:
+            self._raise_for_status(resp)
+            return self._read_stream(resp, stop_check)
+        finally:
+            resp.close()
+
+    def _read_stream(self, resp, stop_check) -> Dict:
+        message: Dict = {"role": "assistant", "content": ""}
+        parts, thinking, calls = [], [], []
+        last: Dict = {}
+        count = 0
+        try:
+            for line in resp.iter_lines():
+                if stop_check and stop_check():
+                    raise AIStopped("Stopped.")
+                if not line:
+                    continue
+                last = json.loads(line)
+                if not isinstance(last, dict):
+                    raise ValueError("not an object")
+                if last.get("error"):
+                    raise AIGenerationError(f"{self.label}: {last['error']}")
+                count += 1
+                m = last.get("message") or {}
+                parts.append(m.get("content") or "")
+                thinking.append(m.get("thinking") or "")
+                calls += m.get("tool_calls") or []
+        except requests.RequestException as e:
+            raise AIGenerationError(
+                f"The connection to {self.label} was lost before the answer was complete.") from e
+        except ValueError as e:
+            raise AIGenerationError(f"{self.label} returned a non-JSON response.") from e
+        if last.get("done") is False or (count > 1 and not last.get("done")):
+            raise AIGenerationError(f"{self.label} stopped before the answer was complete.")
+        message["content"] = "".join(parts)
+        if any(thinking):
+            message["thinking"] = "".join(thinking)
+        if calls:
+            message["tool_calls"] = calls
+        return {**last, "message": message}
+
+    def _raise_for_status(self, resp):
+        try:
+            super()._raise_for_status(resp)
+        except AIGenerationError as e:
+            if "memory" in str(e).lower():
+                raise AIGenerationError(f"{e} — pick a smaller Context for this model.") from e
+            raise
+
+    def refresh_models(self):
+        self.__dict__.pop("_show_cache", None)
+        self.__dict__.pop("_default_cache", None)
+        return super().refresh_models()
+
     # --- per-model capabilities (/api/show), for the chat settings ---
     _SHOW_TTL = 600.0
+    _SHOW_RETRY = 5.0
 
     def _show(self, model: str) -> Dict:
-        """/api/show of one model: {capabilities: [...], context_length: int}.
+        """/api/show of one model: {capabilities: [...], context_length: int (the
+        largest window it takes), num_ctx: int (the size set for it on the server)}.
         Cached; {} when the server can't say (older Ollama, unreachable)."""
+        if not self.is_configured():
+            return {}
         cache = self.__dict__.setdefault("_show_cache", {})
         hit = cache.get(model)
         if hit and time.time() - hit[0] < self._SHOW_TTL:
             return hit[1]
         info: Dict = {}
+        answered = False
         try:
             resp = requests.post(self.base_url() + "/api/show", headers=self._headers(),
                                  json={"model": model}, timeout=_DISCOVERY_TIMEOUT + 5,
                                  proxies=self._proxies())
+            answered = resp.status_code in (200, 404)
             if resp.status_code == 200:
                 data = resp.json() or {}
                 info["capabilities"] = [c for c in data.get("capabilities") or []
@@ -1424,8 +1763,16 @@ class OllamaProvider(SelfHostedProvider):
                     if k.endswith(".context_length") and isinstance(v, int):
                         info["context_length"] = v
                         break
+                size = re.search(r"^\s*num_ctx\s+(\d+)", str(data.get("parameters") or ""), re.M)
+                if size:
+                    info["num_ctx"] = int(size[1])
         except (requests.RequestException, ValueError):
-            info = {}
+            answered = False
+        if not answered:
+            # Busy or unreachable just now: keep what was known, and ask again soon.
+            info = hit[1] if hit else {}
+            cache[model] = (time.time() - self._SHOW_TTL + self._SHOW_RETRY, info)
+            return info
         cache[model] = (time.time(), info)
         return info
 
@@ -1441,9 +1788,11 @@ class OllamaProvider(SelfHostedProvider):
 
     def model_info(self, model: str) -> Dict:
         show = self._show(model)
+        size, source = self.resolve_num_ctx(model)
         return {
             "id": model,
-            "context_tokens": self.num_ctx(),
+            "context_tokens": size,
+            "context_source": source,
             "max_context_tokens": show.get("context_length"),
             "max_output_tokens": None,
             "efforts": self.efforts_for(model),
@@ -1514,7 +1863,8 @@ class OllamaProvider(SelfHostedProvider):
             name = (m or {}).get("name") or (m or {}).get("model")
             if not name or "embed" in name.lower():
                 continue
-            out.append({"id": name, "name": name, "context_tokens": self.num_ctx()})
+            # The size is asked per model, when one is picked (model_info).
+            out.append({"id": name, "name": name, "context_tokens": self.chosen_num_ctx() or 0})
         return out
 
 
@@ -1541,6 +1891,7 @@ class VLLMProvider(SelfHostedProvider):
     parse_tool_calls = OpenAIProvider.parse_tool_calls
     capture_assistant_turn = OpenAIProvider.capture_assistant_turn
     format_tool_results = OpenAIProvider.format_tool_results
+    forbid_tools = OpenAIProvider.forbid_tools
 
     def discover_models(self):
         try:
@@ -1583,6 +1934,25 @@ def get_provider(provider_id: str) -> AIProvider:
     return p
 
 
+def context_window(provider_id: str, model: str, num_ctx: Optional[int] = None,
+                   starting: bool = False) -> int:
+    """The context window (tokens) a request to this model runs with. ``num_ctx``:
+    the size picked for an Ollama model. ``starting``: a request is about to
+    follow, so an Ollama server may be made to load the model to learn its size."""
+    try:
+        provider = get_provider(provider_id)
+        ollama = isinstance(provider, OllamaProvider)
+        if starting and ollama and not num_ctx:
+            provider.resolve_num_ctx(model, ask=True)
+        info = provider.model_info(model)
+    except Exception:  # noqa: BLE001 — an unknown model still gets a size
+        return context_window_for(model)
+    if ollama and num_ctx:
+        # The size picked for one model can be more than another takes.
+        return max(2048, min(int(num_ctx), int(info.get("max_context_tokens") or num_ctx)))
+    return int(info.get("context_tokens") or 0) or context_window_for(model)
+
+
 def generate(provider_id: str, model: str, messages: List[Message],
              system_prompt: Optional[str] = None,
              stream_cb: StreamCb = None, stop_check: StopCheck = None) -> str:
@@ -1598,17 +1968,23 @@ def generate(provider_id: str, model: str, messages: List[Message],
 
 # Bracket-tag grammar for the text-fallback path (locked decision #2 — Copilot).
 # The model emits e.g. [READ: path/to/file.c] when it wants to inspect code.
+# A tag without an argument counts only alone on its line: `s_tab[list]` and
+# `buf[diff]` are C.
+_FALLBACK_NAMES = (r"FIND|FUNCTION|REFERENCES|CALLGRAPH|PORTS|READ|LIST|SEARCH|MINDMAP|"
+                   r"REQUIREMENTS|DIFF")
 _FALLBACK_TAG_RE = re.compile(
-    r"\[(READ|LIST|SEARCH|MINDMAP|REQUIREMENTS|DIFF|FUNCTION|CALLGRAPH)(?::\s*([^\]]*))?\]",
-    re.IGNORECASE)
+    rf"\[({_FALLBACK_NAMES}):[ \t]*([^\]\n]*)\]|^[ \t]*\[({_FALLBACK_NAMES})\][ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
 _FALLBACK_TAG_TOOL = {
     "READ": "read_file", "LIST": "list_files", "SEARCH": "search_code",
     "MINDMAP": "get_mind_map", "REQUIREMENTS": "get_requirements", "DIFF": "get_diff",
-    "FUNCTION": "get_function", "CALLGRAPH": "get_call_graph",
+    "FUNCTION": "get_function", "CALLGRAPH": "get_call_graph", "FIND": "find_symbols",
+    "REFERENCES": "find_references", "PORTS": "get_ports",
 }
 _FALLBACK_ARG_KEY = {
     "read_file": "path", "list_files": "pattern", "search_code": "query",
-    "get_diff": "file_path", "get_function": "name", "get_call_graph": "name",
+    "get_diff": "file_path", "get_function": "names", "get_call_graph": "name",
+    "find_symbols": "query", "find_references": "name", "get_ports": "filter",
 }
 
 
@@ -1622,6 +1998,7 @@ def _fallback_tool_catalogue(tools: "List[Tool]") -> str:
         arg = _FALLBACK_ARG_KEY.get(t.name)
         sample = f"[{tag}: <{arg}>]" if arg else f"[{tag}]"
         lines.append(f"  {sample} — {t.description}")
+    lines.append("[READ: path/file.c:120-180] reads only those lines.")
     lines.append("Emit a tag only when you need it; otherwise give your final answer.")
     return "\n".join(lines)
 
@@ -1629,7 +2006,7 @@ def _fallback_tool_catalogue(tools: "List[Tool]") -> str:
 def _parse_fallback_calls(text: str) -> "List[ToolCall]":
     calls = []
     for i, m in enumerate(_FALLBACK_TAG_RE.finditer(text or "")):
-        tag = m.group(1).upper()
+        tag = (m.group(1) or m.group(3)).upper()
         arg = (m.group(2) or "").strip()
         name = _FALLBACK_TAG_TOOL[tag]
         key = _FALLBACK_ARG_KEY.get(name)
@@ -1668,39 +2045,128 @@ def _text_json_calls(text: str, tool_names) -> "List[ToolCall]":
     return calls
 
 
+# What the model is told when it has to answer without more lookups.
+_ANSWER_NOW = ("You can't make any more lookups for this question. Answer it now from what "
+               "you have found so far, and say plainly what you couldn't check.")
+_EMPTY_REPLY = "Your last reply was empty. Write your answer now, or call a tool."
+_NOT_RUN = "(Not run: the limit of lookups for one question was reached.)"
+# Must never invite a repeat: Target Tests' tools can flash and write to an ECU.
+_REMOVED = ("(This result was removed to free context; the call was made and finished. Look code "
+            "up again if you need it, but don't repeat a call that saves, writes, runs or "
+            "flashes something.)")
+# Shorter results stay: removing them frees nothing, and they are confirmations.
+_KEEP_RESULT = 400
+_CUT = "\n(The rest was removed to free context.)"
+_FALLBACK_RESULTS = "TOOL RESULTS:\n"
+
+
+def _result_slots(messages: List[Message]) -> List[Tuple[Callable[[], str], Callable[[str], None]]]:
+    """(get, set) of every tool result in the messages a tool loop added,
+    oldest first, in any provider's shape."""
+    slots = []
+
+    def slot(holder, key):
+        if isinstance(holder.get(key), str):
+            slots.append((lambda: holder[key], lambda v: holder.__setitem__(key, v)))
+
+    for m in messages:
+        content = m.get("content")
+        if m.get("role") == "tool":
+            slot(m, "content")
+        elif isinstance(content, list):                     # Anthropic
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    slot(block, "content")
+        elif isinstance(content, str) and content.startswith(_FALLBACK_RESULTS):
+            slot(m, "content")
+        for part in m.get("parts") or ():                   # Gemini
+            response = (part.get("functionResponse") or {}).get("response") \
+                if isinstance(part, dict) else None
+            if isinstance(response, dict):
+                slot(response, "result")
+    return slots
+
+
+def _free_context(added: List[Message], tokens: float, scale: float) -> bool:
+    """Free about ``tokens`` in the messages a tool loop added: the oldest tool
+    results are removed first; the ones the model hasn't seen yet (after its
+    last message) are only shortened. True if anything changed."""
+    last_turn = max((i for i, m in enumerate(added) if m.get("role") in ("assistant", "model")),
+                    default=0)
+    changed = False
+    drop = tokens / scale * _CHARS_PER_TOKEN            # characters still to free
+
+    def replace(text: str, short: str, put) -> None:
+        nonlocal drop, changed
+        if len(short) < len(text):
+            put(short)
+            drop -= len(text) - len(short)
+            changed = True
+
+    for get, put in _result_slots(added[:last_turn]):
+        if drop <= 0:
+            return changed
+        text = get()
+        if len(text) <= _KEEP_RESULT:
+            continue
+        prefix = _FALLBACK_RESULTS if text.startswith(_FALLBACK_RESULTS) else ""
+        replace(text, prefix + _REMOVED, put)
+    fresh = _result_slots(added[last_turn:])
+    size = sum(len(get()) for get, _put in fresh)
+    if drop > 0 and size:
+        share = min(1.0, drop / size)
+        for get, put in fresh:
+            text = get()
+            keep = max(800, int(len(text) * (1 - share)) - len(_CUT))
+            replace(text, text[:keep] + _CUT, put)
+    return changed
+
+
 def generate_with_tools(provider_id: str, model: str, messages: List[Message],
                         tools: "List[Tool]", tool_executor,
                         system_prompt: Optional[str] = None,
-                        max_turns: int = 10, max_tool_calls: int = 40,
-                        max_tool_output_chars: int = 4_000_000,
+                        max_turns: int = 30, max_tool_calls: int = 80,
+                        max_tool_output_chars: int = 2_000_000,
                         on_tool_call=None, on_text=None,
                         stop_check: StopCheck = None,
                         options: Optional[Dict] = None,
-                        on_usage=None, on_tool_result=None) -> str:
+                        on_usage=None, on_tool_result=None,
+                        context_window: Optional[int] = None,
+                        on_context_freed: Optional[Callable[[], None]] = None) -> str:
     """Run an agentic loop: the model may request read-only tools; we execute
     them locally and feed results back until it returns a final answer.
 
-    Native tool-calling for SUPPORTS_TOOLS providers (OpenAI/Anthropic/Gemini);
-    a bracket-tag text fallback for the rest (Copilot). `tool_executor(name, input)
-    -> str` runs a tool (and should itself enforce the per-tool byte cap). Circuit
-    breakers raise AIGenerationError: > max_turns, > max_tool_calls, or cumulative
-    tool output > max_tool_output_chars (a runaway backstop — the model's context
-    window is the real limit, locked decision #3).
+    Native tool-calling where the model has it; a bracket-tag text fallback for
+    the rest. `tool_executor(name, input) -> str` runs a tool (and should itself
+    cap its output).
+
+    The work done is never thrown away: at a limit (``max_turns`` requests,
+    ``max_tool_calls``, ``max_tool_output_chars``) the model is asked once more,
+    without tools, to answer from what it has found. When the conversation nears
+    ``context_window`` tokens (what the model really runs with), or the service says it is too long, the oldest
+    tool results are removed (``on_context_freed`` is then called).
     """
     provider = get_provider(provider_id)
     convo: List[Message] = list(messages)
+    given = len(convo)
     total_calls = 0
     total_chars = 0
+    answer_now = False
+    nudged = False
 
     def _run_calls(calls: "List[ToolCall]") -> Dict[str, tuple]:
-        nonlocal total_calls, total_chars
+        nonlocal total_calls, total_chars, answer_now
         results: Dict[str, tuple] = {}
-        for call in calls:
+        for n, call in enumerate(calls):
             if stop_check and stop_check():
                 raise AIStopped("Stopped during tool execution.")
+            # Gemini has no call ids, so two calls of one tool share theirs.
+            key = call.id if call.id not in results else f"{call.id}#{n}"
+            if answer_now or total_calls >= max_tool_calls:
+                answer_now = True
+                results[key] = (call.name, _NOT_RUN)
+                continue
             total_calls += 1
-            if total_calls > max_tool_calls:
-                raise AIGenerationError(f"Tool-call budget exceeded ({max_tool_calls}).")
             if on_tool_call:
                 on_tool_call(call.name, call.input)
             try:
@@ -1710,9 +2176,9 @@ def generate_with_tools(provider_id: str, model: str, messages: List[Message],
             out = "" if out is None else str(out)
             total_chars += len(out)
             if total_chars > max_tool_output_chars:
-                raise AIGenerationError(
-                    f"Cumulative tool output exceeded {max_tool_output_chars} chars.")
-            results[call.id] = (call.name, out)
+                answer_now = True
+                out = out[:max(0, len(out) - (total_chars - max_tool_output_chars))] + _CUT
+            results[key] = (call.name, out)
             if on_tool_result:
                 on_tool_result(call.name, call.input, out)
         return results
@@ -1723,47 +2189,95 @@ def generate_with_tools(provider_id: str, model: str, messages: List[Message],
     if not native and tools:
         cat = _fallback_tool_catalogue(tools)
         effective_system = (system_prompt + "\n\n" + cat) if system_prompt else cat
+    # Room for the answer, which shares the window with the prompt.
+    limit = context_window - min(8192, context_window // 4) if context_window else None
 
-    for _turn in range(max_turns):
-        if stop_check and stop_check():
-            raise AIStopped("Stopped before turn.")
+    def _build(final: bool):
         url, headers, body = provider.build_request(convo, model, effective_system, tools_param)
         provider.apply_options(body, model, options)
-        data = provider._post_and_json(url, headers, body, stop_check=stop_check)
-        text = provider.parse_response(data)
+        if final and tools:
+            provider.forbid_tools(body)
+        return url, headers, body
+
+    def _free(tokens: float) -> bool:
+        if not _free_context(convo[given:], tokens, token_scale(provider_id, model)):
+            return False
+        if on_context_freed:
+            on_context_freed()
+        return True
+
+    def _request(final: bool) -> Dict:
+        url, headers, body = _build(final)
+        if limit:
+            needed = _estimate_body(body) * token_scale(provider_id, model)
+            # Down to two thirds, so this doesn't happen (and undo the provider's
+            # prompt cache) at every step from here on.
+            if needed > limit and _free(needed - limit * 2 / 3):
+                url, headers, body = _build(final)
+        while True:
+            try:
+                data = provider._post_and_json(url, headers, body, stop_check=stop_check)
+                break
+            except AIContextTooLong:
+                # Ends by itself: at some point nothing is left to free.
+                if not _free(_estimate_body(body) / 2):
+                    raise
+                url, headers, body = _build(final)
+        usage = parse_usage(data)
+        _learn_token_scale(provider_id, model, _estimate_body(body), usage.get("input_tokens", 0))
         if on_usage:
-            on_usage(parse_usage(data))
+            on_usage(usage)
+        return data
 
-        if native:
-            calls = provider.parse_tool_calls(data)
-            if not calls:
-                # Some small models (qwen2.5-coder on Ollama) write the call as
-                # JSON text instead of a tool call: run it if it names a tool.
-                calls = _text_json_calls(text, {t.name for t in tools})
-                if calls:
-                    convo.append({"role": "assistant", "content": text})
-                    results = _run_calls(calls)
-                    blob = "\n\n".join(f"[{name} result]\n{out}"
-                                        for _cid, (name, out) in results.items())
-                    convo.append({"role": "user", "content": "TOOL RESULTS:\n" + blob})
-                    continue
-            if not calls:
-                if on_text and text:
-                    on_text(text)
-                return text
-            convo.append(provider.capture_assistant_turn(data))
-            results = _run_calls(calls)
-            convo.extend(provider.format_tool_results(results))
-        else:
-            calls = _parse_fallback_calls(text)
-            if not calls:
-                if on_text and text:
-                    on_text(text)
-                return text
-            # Record the assistant's tagged message, then feed tool results back.
+    turn = 0
+    while True:
+        turn += 1
+        if stop_check and stop_check():
+            raise AIStopped("Stopped before turn.")
+        final = (answer_now or turn >= max_turns) and turn > 1
+        if final:
+            convo.append({"role": "user", "content": _ANSWER_NOW})
+        data = _request(final)
+        text = provider.parse_response(data)
+
+        calls: "List[ToolCall]" = []
+        as_text = not native
+        if tools and not final:
+            if native:
+                calls = provider.parse_tool_calls(data)
+                if not calls:
+                    # Some small models (qwen2.5-coder on Ollama) write the call as
+                    # JSON text instead of a tool call: run it if it names a tool.
+                    calls = _text_json_calls(text, {t.name for t in tools})
+                    as_text = bool(calls)
+            else:
+                calls = _parse_fallback_calls(text)
+        if final and tools and not native:
+            # Asked for an answer, it may still write tags that nothing will run.
+            text = _FALLBACK_TAG_RE.sub("", text or "").strip()
+        if not calls:
+            if not (text or "").strip() and not final and turn < max_turns and tools:
+                # A thinking model can use its whole output on thinking. Ask again,
+                # then for the answer alone.
+                if nudged:
+                    answer_now = True
+                else:
+                    nudged = True
+                    convo.append({"role": "user", "content": _EMPTY_REPLY})
+                continue
+            if final and not (text or "").strip():
+                raise AIGenerationError(
+                    f"{provider.label} made {total_calls} lookups but wrote no answer. "
+                    "Ask a narrower question, or try another model.")
+            if on_text and text:
+                on_text(text)
+            return text
+        if as_text:
+            # Record the message that asked, then feed the results back as text.
             convo.append({"role": "assistant", "content": text})
-            results = _run_calls(calls)
-            blob = "\n\n".join(f"[{name} result]\n{out}" for _cid, (name, out) in results.items())
-            convo.append({"role": "user", "content": "TOOL RESULTS:\n" + blob})
-
-    raise AIGenerationError(f"Agent did not finish within {max_turns} turns.")
+            blob = "\n\n".join(f"[{name} result]\n{out}"
+                                for _cid, (name, out) in _run_calls(calls).items())
+            convo.append({"role": "user", "content": _FALLBACK_RESULTS + blob})
+        else:
+            convo.append(provider.capture_assistant_turn(data))
+            convo.extend(provider.format_tool_results(_run_calls(calls)))

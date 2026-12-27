@@ -1065,7 +1065,7 @@ export function TestBuilds({
                     <td>
                       {item.message}
                       {item.conflicts.length
-                        ? ` ${item.conflicts.length} conflict(s): a hook that no longer fits, or a changed file whose original has changed.`
+                        ? ` ${item.conflicts.length} conflict(s): a hook that no longer fits, a changed file whose original has changed, or a file whose special characters were lost.`
                         : ""}
                     </td>
                     <td className="tb-actions">

@@ -940,9 +940,8 @@ def write_calltree_report(state: AppState, col_name: str,
                            if t == "PortStateColumn"), None)
     object_pairs = None
     if db.has_release_objects(rid):
-        object_pairs = set(db.get_release_object_edges(rid))
-        for inl in db.get_release_inlined_functions(rid):
-            object_pairs.add((inl["caller"], inl["name"]))
+        from Application_Logic.Logic_Object_Import import object_links
+        object_pairs = object_links(db, rid)[0]
     mains = _model_mains(db)
     models = [(m.name, db.get_model_rows(m.id),
                db.get_model_code_map(m.id, release_id=rid), mains.get(m.id, []))

@@ -22,6 +22,7 @@ const EVENT_NAMES = [
   "sync",
   "target-test",
   "target-debug",
+  "ai-queue",
 ];
 
 const listeners = new Set<Listener>();

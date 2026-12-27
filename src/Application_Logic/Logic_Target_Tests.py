@@ -39,12 +39,14 @@ from __future__ import annotations
 import ast
 import datetime as _dt
 import multiprocessing as mp
+import os
 import re
 import sys
 import time
 import traceback
 from typing import Callable, Dict, List, Optional
 
+from .Logic_Target_Log import TargetLog
 from .Logic_WinIdea_Bridge import (TargetBackend, TargetError, TargetUnavailable,
                                    make_backend, summarize_checks)
 
@@ -614,6 +616,7 @@ def snapshot(backend: TargetBackend, watches: List[str]) -> dict:
 def _child_main(conn, config: dict, tests: List[dict], debug: Optional[dict]) -> None:
     """Child process: connect, check, then run each test (reset before each)."""
     backend = None
+    _log_crashes(config.get("log_file", ""))
     try:
         backend = make_backend(config)
         try:
@@ -658,6 +661,7 @@ def _child_main(conn, config: dict, tests: List[dict], debug: Optional[dict]) ->
         conn.send({"type": "checks", "ok": False, "message": str(e),
                    "checks": [{"name": "Target", "ok": False, "detail": str(e)}]})
     except Exception as e:  # noqa: BLE001 — report, never hang the parent
+        TargetLog(config.get("log_file", "")).error("The runner", e)
         conn.send({"type": "fatal", "message": f"{type(e).__name__}: {e}"})
     finally:
         if backend is not None:
@@ -667,6 +671,18 @@ def _child_main(conn, config: dict, tests: List[dict], debug: Optional[dict]) ->
         except (OSError, EOFError):
             pass
         conn.close()
+
+
+def _log_crashes(log_file: str) -> None:
+    """A crash inside the debugger's DLL ends the process without an exception:
+    have its stack written beside the log. Only in the runner's own process."""
+    if not log_file or mp.parent_process() is None:
+        return
+    try:
+        import faulthandler
+        faulthandler.enable(file=open(log_file + ".crash.txt", "w", encoding="utf-8"))  # noqa: SIM115
+    except OSError:
+        pass
 
 
 def _safe_info(backend) -> dict:
@@ -764,7 +780,20 @@ def run_in_process(config: dict, tests: List[dict],
         if proc.is_alive():
             proc.terminate()
             proc.join(timeout=2)
+        _end_of_process(config.get("log_file", ""), proc.exitcode)
     return [results[t.get("id")] for t in tests if t.get("id") in results]
+
+
+def _end_of_process(log_file: str, exitcode) -> None:
+    if not log_file:
+        return
+    TargetLog(log_file).write("LOG", f"the runner's process ended with exit code {exitcode}")
+    crash = log_file + ".crash.txt"
+    try:
+        if os.path.getsize(crash) == 0:
+            os.remove(crash)
+    except OSError:
+        pass
 
 
 def _error_result(message: str, verdict: str = VERDICT_ERROR) -> dict:

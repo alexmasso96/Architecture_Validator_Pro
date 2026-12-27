@@ -9,12 +9,31 @@ import type {
   MindmapStatus,
   ProvidersResponse,
   ReleasesResponse,
+  TestGenerationResult,
 } from "../api/types";
 import { useSSE } from "../api/useSSE";
+import { creditText, tokenText } from "../components/AgentUsage";
+import { addToQueue } from "../components/AIQueue";
 import { FolderPicker } from "../components/FolderPicker";
 
 function modelLabel(m: { id: string; name?: string }): string {
   return m.name || m.id;
+}
+
+/** The lines that end a run: what was written, what failed, what it used. */
+function generationSummary(r: TestGenerationResult | undefined): string[] {
+  if (!r) return [];
+  const u = {
+    input_tokens: r.usage.input_tokens,
+    output_tokens: r.usage.output_tokens,
+    cached_tokens: r.usage.cached_tokens,
+  };
+  const credits = r.usage.credits ? creditText({ ai_credits: r.usage.credits }) : "";
+  return [
+    ...(r.output_path ? [`✓ ${r.cases} test case(s) written to ${r.output_path}`] : ["No test case was finished."]),
+    ...r.failed.map((f) => `✗ ${f.title}: ${f.error}`),
+    ...(r.usage.input_tokens ? [`Used ${credits ? `${credits} · ` : ""}${tokenText(u)}`] : []),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -22,7 +41,8 @@ function modelLabel(m: { id: string; name?: string }): string {
 // mind-map builder; right pane: pick an HLT design file, choose test cases, and
 // run the generate_tests job with a live progress terminal. The "previous
 // release" selector is shared with the Change Log (defaults to the lineage
-// parent) and feeds the mind-map diff.
+// parent) and feeds the mind-map diff. The model reads the code with the same
+// tools as AI Chat; its look-ups show in the terminal.
 // ---------------------------------------------------------------------------
 export function AIGeneration({ toast }: { toast: (msg: string) => void }) {
   const [providers, setProviders] = useState<AIProvider[]>([]);
@@ -99,7 +119,16 @@ export function AIGeneration({ toast }: { toast: (msg: string) => void }) {
       setModel(provider.models[0]?.id ?? "");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerId]);
+  }, [provider]);
+
+  // This tab stays open behind Preferences: pick up accounts linked there.
+  useEffect(() => {
+    const onChange = () => {
+      api.get<ProvidersResponse>("/ai/providers").then((r) => setProviders(r.providers)).catch(() => {});
+    };
+    window.addEventListener("ai-settings-changed", onChange);
+    return () => window.removeEventListener("ai-settings-changed", onChange);
+  }, []);
 
   const refreshMindmap = useCallback(async () => {
     try {
@@ -223,14 +252,16 @@ export function AIGeneration({ toast }: { toast: (msg: string) => void }) {
           }
           if (job.status === "done") {
             setRunning(false);
-            setLog((prev) => [...prev, "✓ Generation complete."]);
-            toast("Low-level tests generated.");
+            const r = job.result as TestGenerationResult | undefined;
+            const failed = r?.failed ?? [];
+            setLog((prev) => [...prev, ...generationSummary(r)]);
+            toast(failed.length ? `${failed.length} test case(s) could not be generated.` : "Low-level tests generated.");
           } else if (job.status === "failed") {
             setRunning(false);
             setLog((prev) => [...prev, `✗ ${job.error || "Generation failed."}`]);
           } else if (job.status === "cancelled") {
             setRunning(false);
-            setLog((prev) => [...prev, "■ Cancelled."]);
+            setLog((prev) => [...prev, "■ Cancelled.", ...generationSummary(job.result as TestGenerationResult | undefined)]);
           }
         }
       },
@@ -260,6 +291,21 @@ export function AIGeneration({ toast }: { toast: (msg: string) => void }) {
       setRunning(false);
       setLog((prev) => [...prev, `✗ ${(e as Error).message}`]);
       toast(`Could not start generation: ${(e as Error).message}`);
+    }
+  }
+  async function queueGen() {
+    try {
+      toast(
+        await addToQueue("generate", `${parsed?.model_name ?? hltName}: ${selected.size} test design(s)`, {
+          provider_id: providerId,
+          model,
+          hlt_path: hltPath,
+          test_case_ids: Array.from(selected),
+          previous_release_id: prevReleaseId,
+        }),
+      );
+    } catch (e) {
+      toast(`Could not add it: ${(e as Error).message}`);
     }
   }
   async function cancelGen() {
@@ -468,6 +514,14 @@ export function AIGeneration({ toast }: { toast: (msg: string) => void }) {
                 Cancel
               </button>
             )}
+            <button
+              className="scope-btn"
+              disabled={!providerId || !model || !hltPath || selected.size === 0}
+              title="Do this later, for example overnight. The queue is ☾ at the top."
+              onClick={queueGen}
+            >
+              ☾ Add to queue
+            </button>
             <button className="save-btn" disabled={!canGenerate} onClick={generate}>
               {running ? "Generating…" : "Generate Low-Level Tests"}
             </button>

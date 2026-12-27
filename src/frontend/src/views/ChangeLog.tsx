@@ -2,13 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import { useSSE } from "../api/useSSE";
 import type {
+  AIProvider,
   ChangelogResponse,
   CompareRelease,
   DiffLineKind,
   FileDiffResponse,
   ModelsResponse,
+  ProvidersResponse,
   ReleasesResponse,
 } from "../api/types";
+import { ModelSelect } from "./AIChat";
+
+const AI_PREFS = "changelog-ai-model";
 
 type LoadState = "loading" | "ready" | "error";
 
@@ -125,7 +130,7 @@ function DiffColumns({ diff }: { diff: FileDiffResponse }) {
 // ---------------------------------------------------------------------------
 // Change Log view.
 // ---------------------------------------------------------------------------
-export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
+export function ChangeLog({ toast, canEdit }: { toast: (msg: string) => void; canEdit: boolean }) {
   const [state, setState] = useState<LoadState>("loading");
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<ChangelogResponse | null>(null);
@@ -134,6 +139,17 @@ export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [diff, setDiff] = useState<FileDiffResponse | null>(null);
   const [aiOpen, setAiOpen] = useState(true);
+
+  // The AI summary: which model writes it, and the job while it does.
+  const [providers, setProviders] = useState<AIProvider[]>([]);
+  const [pick, setPick] = useState<{ providerId: string; model: string }>(() => {
+    try {
+      return { providerId: "", model: "", ...JSON.parse(localStorage.getItem(AI_PREFS) || "{}") };
+    } catch {
+      return { providerId: "", model: "" };
+    }
+  });
+  const [writing, setWriting] = useState<string | null>(null);
 
   // Compute-diff placeholder state.
   const [releases, setReleases] = useState<ReleasesResponse | null>(null);
@@ -171,6 +187,41 @@ export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    const load = () =>
+      api
+        .get<ProvidersResponse>("/ai/providers")
+        .then((r) => {
+          setProviders(r.providers);
+          const usable = r.providers.filter((p) => p.configured && p.models.length);
+          setPick((cur) =>
+            !usable.length || usable.some((p) => p.id === cur.providerId && p.models.some((m) => m.id === cur.model))
+              ? cur
+              : { providerId: usable[0].id, model: usable[0].models[0].id },
+          );
+        })
+        .catch(() => {});
+    load();
+    window.addEventListener("ai-settings-changed", load);
+    return () => window.removeEventListener("ai-settings-changed", load);
+  }, []);
+  useEffect(() => localStorage.setItem(AI_PREFS, JSON.stringify(pick)), [pick]);
+
+  async function writeSummary() {
+    if (!data) return;
+    setWriting("Starting…");
+    try {
+      await api.post("/jobs/summarize_changes", {
+        provider_id: pick.providerId,
+        model: pick.model,
+        model_id: data.model_id,
+      });
+    } catch (e) {
+      setWriting(null);
+      toast(`AI Summary: ${(e as Error).message}`);
+    }
+  }
 
   // Load releases for the compute-diff dropdown only when no diff exists yet.
   useEffect(() => {
@@ -231,6 +282,24 @@ export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
   useSSE(
     useCallback(
       (e) => {
+        if (e.event === "job" && e.data?.kind === "summarize_changes") {
+          const { status, message, error: failed, result } = e.data as {
+            status: string;
+            message?: string;
+            error?: string;
+            result?: { used?: string };
+          };
+          if (status === "running") setWriting(message || "Working…");
+          else if (status !== "queued") {
+            setWriting(null);
+            if (status === "failed") toast(`AI Summary: ${failed}`);
+            if (status === "done") {
+              refreshAll();
+              toast(`AI Summary written${result?.used ? `: ${result.used}` : "."}`);
+            }
+          }
+          return;
+        }
         if (e.event !== "job" || e.data?.kind !== "release_diff") return;
         const st = e.data.status;
         if (st === "done") {
@@ -240,7 +309,7 @@ export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
           setComputing(false);
         }
       },
-      [refreshAll],
+      [refreshAll, toast],
     ),
   );
 
@@ -420,6 +489,30 @@ export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
             <span className="cl-ai-caret">{aiOpen ? "▾" : "▸"}</span>
             AI Summary
           </button>
+          {aiOpen && canEdit && (
+            <div className="cl-ai-make">
+              <ModelSelect
+                providers={providers}
+                providerId={pick.providerId}
+                model={pick.model}
+                onChange={(providerId, model) => setPick({ providerId, model })}
+              />
+              <button
+                className="scope-btn sm"
+                disabled={writing != null || !pick.model || data.files.length === 0}
+                title="The AI reads the changes, and the code around them, and writes a change log for the release"
+                onClick={writeSummary}
+              >
+                {writing != null ? "Writing…" : aiHtml ? "Write again" : "Write summary"}
+              </button>
+              {writing && <div className="cl-ai-note">{writing}</div>}
+              {!writing && data.ai_model && (
+                <div className="cl-ai-note">
+                  By {data.ai_model}, {data.ai_at.slice(0, 16).replace("T", " ")}. Check it before you use it.
+                </div>
+              )}
+            </div>
+          )}
           {aiOpen &&
             (aiHtml ? (
               <div
@@ -427,7 +520,7 @@ export function ChangeLog({ toast }: { toast: (msg: string) => void }) {
                 dangerouslySetInnerHTML={{ __html: aiHtml }}
               />
             ) : (
-              <div className="cm-det-empty">No AI change log available.</div>
+              <div className="cm-det-empty">No AI summary of these changes yet.</div>
             ))}
         </div>
       </div>

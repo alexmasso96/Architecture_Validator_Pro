@@ -129,6 +129,8 @@ export function AISettings() {
     try {
       const r = await api.get<ProvidersResponse>("/ai/providers");
       setProviders(r.providers);
+      // The chat keeps its own copy, and stays open behind this dialog.
+      window.dispatchEvent(new Event("ai-settings-changed"));
       setError(null);
     } catch (e) {
       setError((e as Error).message);
@@ -363,7 +365,7 @@ function SelfHostedConfig({
   const [apiKey, setApiKey] = useState("");
   const [tools, setTools] = useState(ep.supports_tools);
   const [useProxy, setUseProxy] = useState(ep.use_proxy);
-  const [numCtx, setNumCtx] = useState<string>(String(ep.num_ctx ?? 16384));
+  const [numCtx, setNumCtx] = useState<string>(ep.num_ctx ? String(ep.num_ctx) : "");
   const [busy, setBusy] = useState(false);
   const [test, setTest] = useState<{ ok: boolean; detail: string } | null>(null);
 
@@ -378,7 +380,8 @@ function SelfHostedConfig({
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
         supports_tools: tools,
         use_proxy: useProxy,
-        ...(isOllama ? { num_ctx: Number(numCtx) || 16384 } : {}),
+        // Empty: use the size set on the server for each model.
+        ...(isOllama ? { num_ctx: Number(numCtx) || null } : {}),
       });
       setApiKey("");
       onNote(`Saved ${provider.label} endpoint.`);
@@ -450,13 +453,14 @@ function SelfHostedConfig({
           Use network proxy
         </label>
         {isOllama && (
-          <label title="Context window Ollama allocates per request (num_ctx). Larger fits more source/mind-map context but needs more GPU/RAM.">
+          <label title="Leave empty to use the context size set on the server for each model (num_ctx). Enter a number to use that size for every model instead; a larger one needs more GPU memory.">
             Context
             <input
               type="number"
               className="ai-prov-key ai-selfhost-ctx"
               min={2048}
               step={2048}
+              placeholder="from server"
               value={numCtx}
               onChange={(e) => setNumCtx(e.target.value)}
             />

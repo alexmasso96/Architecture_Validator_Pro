@@ -367,9 +367,12 @@ def _parser():
 
 
 def file_function_list(content: str, relpath: str) -> List[FunctionInfo]:
-    """The functions defined in one file, without building a whole index."""
+    """The functions defined in one file, without building a whole index.
+
+    The regex scan fills in what the parser can't read. It is called directly:
+    ck.file_function_list would come straight back here."""
     if not available() or relpath.lower().endswith(CPP_EXTS):
-        return ck.file_function_list(content, relpath)
+        return ck._extract_functions(content, relpath, set())
     macros = learn_type_macros({relpath: content})
     expanded = expand_type_macros(content, macros)
     src = expanded.encode("utf-8")
@@ -378,7 +381,7 @@ def file_function_list(content: str, relpath: str) -> List[FunctionInfo]:
                                relpath, set())
     if tree.root_node.has_error:
         names = {f.name for f in found}
-        found += [f for f in ck.file_function_list(content, relpath) if f.name not in names]
+        found += [f for f in ck._extract_functions(content, relpath, set()) if f.name not in names]
     return found
 
 

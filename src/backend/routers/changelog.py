@@ -15,7 +15,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from Application_Logic.Logic_Change_Log_Tab import parse_and_align_diff
+from Application_Logic.Logic_Change_Log_Tab import parse_and_align_diff, read_change_log
 
 from ..deps import get_state
 from ..security import require_token
@@ -55,14 +55,18 @@ def changelog(model_id: Optional[int] = None,
         mid = _resolve_model_id(state, model_id)
         diff_hash = _diff_hash(db, mid)
         if not diff_hash:
-            return {"model_id": mid, "diff_hash": None, "files": [], "ai_change_log": ""}
+            return {"model_id": mid, "diff_hash": None, "files": [], "ai_change_log": "",
+                    "ai_model": "", "ai_at": ""}
         diffs = db.get_code_diffs(mid, diff_hash)
-        ai_log = db.get_model_metadata(mid).get("ai_change_log", "")
+        written = read_change_log(db, mid, diff_hash)
+        # Written by a version before 3; it doesn't say which diff it's about.
+        ai_log = written.get("text") or db.get_model_metadata(mid).get("ai_change_log", "")
         return {
             "model_id": mid,
             "diff_hash": diff_hash,
             "files": [{"file_path": d["file_path"], "status": d["status"]} for d in diffs],
             "ai_change_log": ai_log or "",
+            "ai_model": written.get("model", ""), "ai_at": written.get("at", ""),
         }
     return _guard(go)
 

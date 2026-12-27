@@ -120,9 +120,19 @@ def _release_code_map(db, release_id, current_source, progress_cb):
             progress_cb(f"Warning: the ELF couldn't be read ({e}); mapping the source only.")
             logger.warning("ELF unavailable for the mind map", exc_info=True)
             parser = None
+    # This becomes the release's Code Map, so it needs what the Code Map tab's own
+    # build has: the calls the compiler's output confirms.
+    import datetime
+    from Application_Logic.Logic_Code_Map_Tab import confirm_and_save, read_images
+    rid = release["id"] if release else release_id
+    images = [(f["elf_path"], f["elf_hash"]) for f in db.get_release_symbol_files(rid)] if release else []
+    names: dict = {}
     code_map = build_code_map(parser, code_index, source_root="",
-                              prefer_source_calls=None if parser else True)
-    db.save_release_code_map(json.dumps(code_map), release_id=release_id)
+                              prefer_source_calls=None if parser else True,
+                              image_edges=read_images(db, rid, images, progress_cb), names_out=names)
+    code_map["image_hashes"] = [h for _p, h in images if h]
+    code_map["built_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    confirm_and_save(db, rid, code_map, names)
     return code_map
 
 
@@ -179,7 +189,9 @@ def run_mindmap_job(jobs, current_source, previous_source, db, release_id=None,
         progress_cb("Mapping the whole project …")
         pm = project_map.build_project_map(code_map, project_models, release_name, now)
         pm["source_hash"] = source_hash
-        db.save_project_map(pm, release_id=release_id)
+        from Application_Logic.Logic_Code_Map_Tab import map_lock
+        with map_lock:                       # it's saved as a part of the Code Map
+            db.save_project_map(pm, release_id=release_id)
     db.commit()
     return len(jobs)
 

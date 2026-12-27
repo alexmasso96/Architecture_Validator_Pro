@@ -33,7 +33,11 @@ def isolated_creds(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 class _Stub(BaseHTTPRequestHandler):
     requests_seen: list = []
-    script: list = []            # queued JSON responses for POSTs
+    script: list = []            # queued JSON responses for POSTs (a list = streamed chunks)
+    show: dict = {}              # /api/show
+    show_code: int = 200
+    default_ctx: int = 0         # what /api/generate loads a model with
+    running: list = []           # /api/ps models
 
     def log_message(self, *a):   # keep pytest output quiet
         pass
@@ -51,6 +55,8 @@ class _Stub(BaseHTTPRequestHandler):
         if self.path == "/api/tags":
             self._send({"models": [{"name": "qwen2.5-coder:7b"},
                                    {"name": "nomic-embed-text:latest"}]})
+        elif self.path == "/api/ps":
+            self._send({"models": _Stub.running})
         elif self.path == "/v1/models":
             self._send({"data": [{"id": "Qwen/Qwen2.5-Coder-32B-Instruct",
                                   "max_model_len": 32768}]})
@@ -60,14 +66,33 @@ class _Stub(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
+        if self.path == "/api/show":
+            self._send(_Stub.show, _Stub.show_code)
+            return
+        if self.path == "/api/generate":
+            _Stub.requests_seen.append(("POST", self.path, dict(self.headers), body))
+            _Stub.running = [{"name": body["model"], "context_length": _Stub.default_ctx}]
+            self._send({"done": True, "done_reason": "load"})
+            return
         _Stub.requests_seen.append(("POST", self.path, dict(self.headers), body))
-        self._send(_Stub.script.pop(0) if _Stub.script else {"error": "no script"})
+        reply = _Stub.script.pop(0) if _Stub.script else {"error": "no script"}
+        if isinstance(reply, list):
+            self.send_response(200)
+            self.end_headers()
+            for chunk in reply:
+                self.wfile.write(json.dumps(chunk).encode() + b"\n")
+            return
+        self._send(reply)
 
 
 @pytest.fixture()
 def stub_server():
     _Stub.requests_seen = []
     _Stub.script = []
+    _Stub.show, _Stub.show_code = {}, 200
+    _Stub.running, _Stub.default_ctx = [], 0
+    for cache in ("_show_cache", "_default_cache"):
+        prov.get_provider("ollama").__dict__.pop(cache, None)
     srv = HTTPServer(("127.0.0.1", 0), _Stub)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -220,6 +245,90 @@ def test_ollama_agent_loop_with_native_tools(stub_server):
     assert second[-2]["tool_calls"][0]["function"]["name"] == "read_file"
     assert second[-1] == {"role": "tool", "content": "void motor_stop(void) {}",
                           "tool_name": "read_file"}
+
+
+def _chunk(content="", done=False, **message):
+    return {"message": {"role": "assistant", "content": content, **message}, "done": done}
+
+
+def test_ollama_reply_is_read_as_a_stream(stub_server):
+    creds.set_endpoint("ollama", {"base_url": stub_server})
+    p = prov.get_provider("ollama")
+    call = {"function": {"name": "read_file", "arguments": {"path": "a.c"}}}
+    _Stub.script = [[_chunk(thinking="hm"), _chunk("Hel"), _chunk("lo", tool_calls=[call]),
+                     {**_chunk(done=True), "prompt_eval_count": 9, "eval_count": 2}]]
+    data = p._post_and_json(stub_server + "/api/chat", {}, {"model": "m", "stream": False})
+    assert _Stub.requests_seen[-1][3]["stream"] is True
+    assert data["message"] == {"role": "assistant", "content": "Hello", "thinking": "hm",
+                               "tool_calls": [call]}
+    assert prov.parse_usage(data) == {"input_tokens": 9, "output_tokens": 2}
+    # Half an answer isn't passed off as a whole one.
+    for cut in ([_chunk("Hel"), _chunk("lo")], [_chunk("The")]):
+        _Stub.script = [cut]
+        with pytest.raises(prov.AIGenerationError, match="before the answer was complete"):
+            p._post_and_json(stub_server + "/api/chat", {}, {"model": "m"})
+    _Stub.script = [[_chunk("Hel"), {"error": "out of memory"}]]
+    with pytest.raises(prov.AIGenerationError, match="out of memory"):
+        p._post_and_json(stub_server + "/api/chat", {}, {"model": "m"})
+    # Stop takes effect while the model is writing.
+    _Stub.script = [[_chunk("a"), _chunk("b"), _chunk(done=True)]]
+    stops = iter([False, False, True])
+    with pytest.raises(prov.AIStopped):
+        p._post_and_json(stub_server + "/api/chat", {}, {"model": "m"},
+                         stop_check=lambda: next(stops, True))
+
+
+def test_context_size_comes_from_the_server(stub_server):
+    p = prov.get_provider("ollama")
+
+    def size(show=None, default=0, options=None, **endpoint):
+        _Stub.show, _Stub.default_ctx = show or {}, default
+        for cache in ("_show_cache", "_default_cache"):
+            p.__dict__.pop(cache, None)
+        creds.set_endpoint("ollama", {"base_url": stub_server, **endpoint})
+        if default:
+            p.resolve_num_ctx("m", ask=True)
+        _u, _h, body = p.build_request([{"role": "user", "content": "x"}], "m", None)
+        p.apply_options(body, "m", options)
+        info = p.model_info("m")
+        assert options or body["options"]["num_ctx"] == info["context_tokens"]
+        return body["options"]["num_ctx"], info["context_source"]
+
+    big = {"parameters": "top_k   20\nnum_ctx                        131072\n",
+           "model_info": {"qwen.context_length": 1_048_576}}
+    assert size(big) == (131072, "server")
+    # A size picked in the chat or in AI Settings wins.
+    assert size(big, options={"num_ctx": 32768})[0] == 32768
+    assert size(big, num_ctx=65536) == (65536, "settings")
+    # Settings used to save 16384 whether it was chosen or not.
+    assert size(big, num_ctx=16384) == (131072, "server")
+    assert size(big, num_ctx=16384, num_ctx_chosen=True) == (16384, "settings")
+    assert size({**big, "model_info": {"x.context_length": 32768}}, num_ctx=65536) \
+        == (32768, "settings")                           # more than the model takes
+    # The model has no size of its own: the server's default, learnt when a chat
+    # starts, unless it's too small for the agent.
+    plain = {"model_info": {"llama.context_length": 131072}}
+    assert size(plain, default=125000) == (125000, "server")
+    assert size(plain, default=4096) == (16384, "app")
+    assert size(plain) == (16384, "app")
+    # What a loaded model runs with is mostly what this app asked for: no answer.
+    _Stub.running = [{"name": "m", "context_length": 65536}]
+    assert p.resolve_num_ctx("m") == (16384, "app")
+    assert size({"model_info": {"tiny.context_length": 8192}}) == (8192, "app")
+
+
+def test_a_failed_lookup_doesnt_change_the_context_size(stub_server, monkeypatch):
+    creds.set_endpoint("ollama", {"base_url": stub_server})
+    p = prov.get_provider("ollama")
+    _Stub.show_code = 503                               # busy: known to be unknown for a moment
+    assert p.resolve_num_ctx("m") == (16384, "app")
+    _Stub.show, _Stub.show_code = {"parameters": "num_ctx 131072"}, 200
+    monkeypatch.setattr(p, "_SHOW_RETRY", -1, raising=False)
+    p.__dict__.pop("_show_cache")
+    assert p.resolve_num_ctx("m") == (131072, "server")
+    _Stub.show_code = 503
+    p._show_cache["m"] = (0, p._show_cache["m"][1])      # expired
+    assert p.resolve_num_ctx("m") == (131072, "server")  # what was known stays
 
 
 def test_vllm_text_fallback_when_tools_disabled(stub_server):

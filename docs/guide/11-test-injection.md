@@ -84,6 +84,32 @@ A few things to know:
 - **Your build still has to compile them.** A makefile that finds all `.c` files picks them up by itself. With a fixed file list, add them to the makefile, or use `#include "harness.c"` in a hook.
 - **Replacing a source file drops its hooks**, because the whole file is swapped. The app reports those hooks as conflicts.
 
+## Test code that's already integrated
+
+Large test code is often written outside the app, straight into a copy of the project. You don't have to copy it into hooks by hand:
+
+1. Select a test project and click **⇄** next to *Changed Files*.
+2. Choose the **folder with the test code in it**.
+3. Choose what to **compare with**: the active release's source, or another folder if the test code was written into a different version. In that case, choose that version without the test code.
+4. Click **Compare**. The app lists every file that differs. Click one to see what was changed, and choose what it becomes.
+5. Click **Import**.
+
+| Choice | What happens |
+|---|---|
+| **Hooks** | Each added block becomes a hook. Changed or removed lines become a pair of hooks: `#if 0` switches the original lines off, and the second hook ends that and holds the new lines. |
+| **Whole file** | The test project keeps the complete file, and it replaces the original in a build. Used for files that aren't C, and where hooks can't work, such as a change inside a macro. |
+| **New file** | A file the originals don't have is added. |
+| **Leave out** | The difference is ignored. |
+
+A few things to know:
+
+- **Hooks are only offered when they give the same file back.** The app applies them to the original and compares the result line by line.
+- **Neither folder is changed.** They can also start at different levels, such as `src/a.c` and `MyProject/src/a.c`.
+- **Import again** after changing the test code outside. The new import replaces what the last one made. Hooks and files you made in the app stay. If you changed imported ones in the app, you're warned first.
+- **Build output isn't compared.** New files in folders such as `out` or `tools`, and new files that aren't C, are left out unless you choose them.
+- **Delete** on one half of a replacement removes both hooks, and the halves can't be moved. In a release where one half has no place, or where the replaced lines were changed, neither is applied and both are reported as conflicts.
+- **Files that aren't UTF-8** keep their special characters, as long as the file in the source folder is the one that was imported into the release. If not, the pre-flight check of a test build tells you.
+
 ## Building
 
 Set the build up once in **Preferences → Paths**:

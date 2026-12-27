@@ -1,6 +1,67 @@
-# v3.5.0-beta.3 — Tabs keep their work
+# v3.5.0-beta.3 — Tabs keep their work, the AI finds its way
 
-This beta fixes problems found while using beta.2.
+This beta fixes problems found while using beta.2, and reworks how the AI looks things up in AI Chat, Target Tests and AI Generation.
+
+## 🤖 AI Chat and Target Tests: better lookups, no lost answers
+- **The agent can find things from plain words.** Before, it had to guess keywords, and then read whole files. It can now search for a symbol by meaning ("window pinch current limit" finds `pinch_thresh_ma`), see a function's code directly, and ask who writes, reads or calls something.
+- **It tells writes from reads, calls and comments,** also in code split over `#if` branches, and it isn't misled by a Code Map built from an older copy of the source.
+- **It knows the architecture ports** of every model, not only the ones of the open model.
+- **Fixed: searching in one file always found nothing,** so the agent concluded that the text wasn't there.
+- **Fixed: asking about a variable returned some function with a similar name.**
+- **Generated files no longer flood the results.** They come last, and a file is read in parts instead of whole.
+- **Fixed: a long search ended with an error and no answer.** At its limit, the agent now answers from what it has found. The limit is also higher, and old results make room when the context window fills up.
+- **Fixed: slow self-hosted models were cut off after 2 minutes.** Ollama now has no time limit once it writes.
+- **Stop takes effect at once,** also while the model is loading or reading, and ends the generation on an Ollama server.
+- **Fixed: with Claude models on Copilot, the agent could stop after "Let me look…".** Not yet tried with a real Copilot account.
+
+## 🧪 AI Generation reads the code
+- **The AI now looks up the code for each test case,** with the same tools as AI Chat. Before, it was given the first 12,000 characters of the files that shared most words with the test cases, which in a project with generated RTE files was often only generated code.
+- **The code mind map is now really used.** It was shown in the view, but never sent to the AI.
+- **The console shows what the AI looks up,** and the tokens and credits each case used. A run takes longer than before, because each case takes several requests.
+- **Fixed: generating one test case removed the others from the output file.** Only the cases you generate are replaced now.
+- **Fixed: one failed test case lost the whole run.** The file is saved after every case, so finished ones are also kept when you cancel.
+
+## 📝 Change Log: the AI summary works
+- **The AI Summary panel had no way to fill it.** Choose a model and click **Write summary**: the AI reads the changes and the code around them, and writes the change log with the interfaces affected and what is worth testing.
+
+## ☾ Overnight queue (new)
+- **Let the AI work while you're away.** Add test designs, Target Tests questions and approved target tests to a queue, and start it now or at a time you choose. The answers are there in the morning, and can be saved as one Markdown file.
+- **It ends when you say so:** at a time, or at a number of Copilot credits. The computer is kept awake.
+- **Safe on the ECU:** from the queue, the AI never flashes, and only approved tests are run. The queue and your own chat never use the target at the same time.
+
+## 💉 Test Injection: hooks from test code you already integrated
+- **New: ⇄ next to Changed Files** takes the test code out of a copy of the project it was written into. The app compares the copy with the release's source, or with the version it was written into, and turns every addition into a hook. You see each file's changes and choose what it becomes: hooks, a whole file, or nothing.
+- **Changed lines work too:** the original lines are switched off with `#if 0`, and the new ones follow. Hooks are only offered when they give exactly the same file back. If a later release changed those lines, you're told instead of the change being switched off.
+- **Fixed: special characters in files that aren't UTF-8,** such as ° in a text, were damaged in test builds of a file with hooks. They stay as they are now.
+- **Import again** when the test code changed. Only what the last import made is replaced.
+- **Fixed: listing the functions of a file the parser can't fully read took seconds,** and minutes for a very large one, because two parsers kept handing it to each other.
+
+## 🎯 Target Tests: logs for trying it on an ECU
+- **New: a log folder,** in **Preferences → Paths**. Every connection check, run, debug session and AI answer writes a text file there with everything sent to winIDEA and its replies, so a problem on your bench can be found from the files.
+- **The connection check says when winIDEA's SDK is for another Python version,** and what to do. The app needs winIDEA 9.21.408 or newer, or a matching SDK in a folder of its own.
+- **Fixed: a script the AI tried could change variables although memory writes were off,** when it was written in an unusual way.
+- **Stop now also ends a script the AI is trying,** which has the same time limit as a test.
+- **Something your winIDEA version can't do is now reported as that,** instead of as an internal error.
+
+## 🔗 Object files: links from Green Hills and Renesas builds
+- **Fixed: calls were lost when the code isn't in a section named `.text`,** as with `#pragma ghs section` or AUTOSAR MemMap. Every section that holds code is read now.
+- **Fixed: files with one or two functions kept the `_` before their names** and matched nothing. The whole folder decides now, together with the release's own function names.
+- **Fixed: calls within one file were missing on RH850,** because the assembler leaves no trace of them outside the code. They are read from the instructions now.
+- **On RH850 the linked image confirms calls by itself,** also without object files. Build the Code Map again to see it.
+- **Imported links show at once.** Before, the Code Map had to be built again. Calls that only the compiler's output shows, such as those made by macros, are added to the map.
+- **New: an import report,** opened from the **Objects** badge. It says what was read, what fits the Code Map and what looks wrong.
+- **Only real calls count as verified.** Taking a function's address, as when a callback is registered, isn't a call, and tables between the code aren't read as calls. Where several `static` functions share a name, only the calls all of them make are used.
+- **The calls come from the release's own image.** A later build at the same place isn't mixed in.
+- **Renesas `.obj` files** are found, too.
+- Tested on RH850 files put together by hand, not yet on the output of a Green Hills compiler.
+
+## 🪙 AI Chat: tokens, credits and context
+- **Credits are what Copilot reports for each request,** instead of a guess from the balance, which was rounded and included use elsewhere. A guess is still shown when Copilot reports nothing, marked **≈**. Not yet tried with a real Copilot account.
+- **Cached tokens are counted apart.** The agent repeats the conversation after every lookup, so one total made a short question look enormous.
+- **The context meter is closer to the truth.** It showed about a third less than the model counted.
+- **Ollama uses the context size set on your server.** The app used to override it with 16k. A 16k saved in **AI Settings** is ignored, because it was saved there even if you never chose it: enter it again if you want it.
+- **Target Tests shows tokens, credits and context too.** Its AI uses the same code tools as AI Chat.
+- **Claude with an API key uses prompt caching,** which makes long searches cheaper.
 
 ## 🗂️ Tabs keep their state
 - **Fixed: switching tabs reset the tab you left.** Each tab now stays open in the background once you've opened it. A build keeps running and its console keeps filling, the call tree and the Code Map stay where you left them, and an AI Chat answer keeps coming while you look at another tab.

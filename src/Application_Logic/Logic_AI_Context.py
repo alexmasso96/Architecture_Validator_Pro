@@ -10,8 +10,7 @@ Pure (no-Qt) helpers for the AI Test Case Generation tab (Phase 3):
   * find_hlt_files / parse_hlt_file — discover and parse the generated
     "<Model>_Test_Case_Design.md" files from disk (the AI reads these, not the
     in-memory model data).
-  * build_source_context — keyword-relevance source extraction within a budget.
-  * build_messages — assemble the provider message list for one test case.
+  * build_system_prompt / build_case_message — the prompt of one test case.
   * write_lowlevel_output — write "<Model>_LowLevel.md".
 
 Everything here is import-safe without PyQt, so it is unit-testable in isolation.
@@ -23,7 +22,7 @@ import hashlib
 import logging
 import os
 import re
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 # Progress for the long file-by-file diff surfaces in the LoadingDialog / mind-map
 # loading window (both attach a handler to the root logger).
@@ -214,6 +213,16 @@ def find_hlt_files(output_dir: str) -> List[str]:
     )
 
 
+def _read_design(path: str) -> str:
+    """A design file's text. An editor may have saved it in the Windows code page."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return f.read()
+    except UnicodeDecodeError:
+        with open(path, "r", encoding="cp1252", errors="replace") as f:
+            return f.read()
+
+
 def parse_hlt_file(md_path: str) -> Dict:
     """Parse one HLT design file.
 
@@ -226,8 +235,7 @@ def parse_hlt_file(md_path: str) -> Dict:
     Each test case 'raw' is the full markdown block from its '## Test Case:'
     header up to (but excluding) the next test case / end of file.
     """
-    with open(md_path, "r", encoding="utf-8") as f:
-        text = f.read()
+    text = _read_design(md_path)
 
     m = re.search(r"^#\s+(.+)$", text, re.MULTILINE)
     title = m.group(1).strip() if m else os.path.basename(md_path)
@@ -261,105 +269,23 @@ def parse_hlt_file(md_path: str) -> Dict:
 
 
 # ---------------------------------------------------------------------------
-# Source-code context
-# ---------------------------------------------------------------------------
-
-_SRC_EXTS = (".c", ".h", ".cpp", ".hpp", ".cc")
-_STOPWORDS = {
-    "the", "and", "for", "are", "with", "that", "this", "test", "case", "given",
-    "when", "then", "shall", "should", "must", "value", "verify", "check",
-}
-
-
-def extract_keywords(texts: List[str], limit: int = 40) -> List[str]:
-    """Distinct lowercased tokens (>=3 chars, non-stopword) from the inputs."""
-    seen: List[str] = []
-    seen_set = set()
-    for t in texts:
-        for tok in re.split(r"[^A-Za-z0-9_]+", t or ""):
-            tok = tok.lower()
-            if len(tok) < 3 or tok in _STOPWORDS or tok in seen_set:
-                continue
-            seen_set.add(tok)
-            seen.append(tok)
-            if len(seen) >= limit:
-                return seen
-    return seen
-
-
-def build_source_context(source, input_texts: List[str],
-                         budget_chars: int = 12000) -> str:
-    """Scan a source tree, score files by keyword relevance, and pack the most
-    relevant content into a budget-limited context string.
-
-    ``source`` may be a filesystem path (str) OR a SourceProvider (#2E, e.g. a
-    release's source from the DB). Returns "" when there is no usable source.
-    """
-    if not source:
-        return ""
-
-    from Application_Logic.Logic_Source_Store import as_provider
-    provider = as_provider(source)
-    listed = [sf for sf in provider.list_files()
-              if sf.rel_path.lower().endswith(_SRC_EXTS)]
-    if not listed:
-        return ""
-
-    keywords = extract_keywords(input_texts)
-
-    scored = []
-    for sf in listed:
-        content = provider.read_file(sf.rel_path)
-        if content is None:
-            continue
-        lc = content.lower()
-        name_lc = os.path.basename(sf.rel_path).lower()
-        score = sum(lc.count(k) for k in keywords) + 5 * sum(k in name_lc for k in keywords)
-        if score > 0:
-            scored.append((score, sf.rel_path, content))
-    scored.sort(key=lambda x: x[0], reverse=True)
-
-    if not scored:
-        return ""
-
-    parts = [f"[CODE CONTEXT — {len(listed)} source files scanned, "
-             f"keywords: {', '.join(keywords[:10])}]\n"]
-    used = len(parts[0])
-    for _score, fp, content in scored:
-        rel = os.path.basename(fp)
-        header = f"\n/* ===== {rel} ===== */\n"
-        remaining = budget_chars - used - len(header)
-        if remaining <= 200:
-            break
-        snippet = content if len(content) <= remaining else content[:remaining] + "\n/* ...truncated... */"
-        parts.append(header + snippet)
-        used += len(header) + len(snippet)
-    return "".join(parts)
-
-
-# ---------------------------------------------------------------------------
 # Message assembly
 # ---------------------------------------------------------------------------
 
-def build_messages(rules: str, prompt: str, test_case_raw: str,
-                   source_context: str = "") -> List[Dict[str, str]]:
-    """Build the provider message list for generating ONE test case's low-level
-    design. System carries the task prompt + rules; user carries the source
-    context + the high-level test case."""
-    system = f"{prompt}\n\n---\n# RULES\n{rules}"
-    user_parts = []
-    if source_context:
-        user_parts.append(source_context)
-    user_parts.append("# HIGH-LEVEL TEST CASE\n" + test_case_raw)
-    user_parts.append(
-        "\nGenerate ONLY the markdown content that belongs under the "
-        f"'{LOWLEVEL_HEADER}' header for this test case. Do not repeat the "
-        "high-level test case."
-    )
-    return [
-        {"role": "system", "content": system},
-        {"role": "user", "content": "\n\n".join(user_parts)},
-    ]
+def build_system_prompt(rules: str, prompt: str) -> str:
+    """The task prompt and the rules, the same for every test case."""
+    return f"{prompt}\n\n---\n# RULES\n{rules}"
+
+
+def build_case_message(test_case_raw: str) -> List[Dict[str, str]]:
+    """The request for ONE test case's low-level design. A design the case
+    already has (or its placeholder) is left out: this one replaces it."""
+    raw = (test_case_raw or "").split(LOWLEVEL_HEADER)[0].rstrip()
+    return [{"role": "user", "content":
+             "# HIGH-LEVEL TEST CASE\n" + raw
+             + "\n\nGenerate ONLY the markdown content that belongs under the "
+               f"'{LOWLEVEL_HEADER}' header for this test case. Do not repeat the "
+               "high-level test case."}]
 
 
 # ---------------------------------------------------------------------------
@@ -382,9 +308,15 @@ def clean_generated(text: str) -> str:
             t = t[nl + 1:].strip()
         if t.endswith("```"):
             t = t[:-3].strip()
-    if t.startswith(LOWLEVEL_HEADER):
-        t = t[len(LOWLEVEL_HEADER):].lstrip()
-    return t
+    # The echoed header, and any words a model wrote before it.
+    header = re.search(rf"(?m)^{re.escape(LOWLEVEL_HEADER)}[ \t]*$", t)
+    if header:
+        before, t = t[:header.start()], t[header.end():].strip()
+        if len(re.findall(r"(?m)^```", before)) % 2:
+            # The answer was in a code fence that opened before the header.
+            t = re.sub(r"\n?```[ \t]*\Z", "", t)
+    # The file is split into its test cases at these headings.
+    return re.sub(r"(?m)^##(?=\s+Test Case:)", "####", t)
 
 
 def sanitize_filename(name: str) -> str:
@@ -392,19 +324,60 @@ def sanitize_filename(name: str) -> str:
     return safe or "model"
 
 
+def lowlevel_path(output_dir: str, model_name: str) -> str:
+    return os.path.join(output_dir, f"{sanitize_filename(model_name)}_LowLevel.md")
+
+
+def read_lowlevel_output(output_dir: str, model_name: str, test_cases: List[Dict]):
+    """What '<Model>_LowLevel.md' already holds, so generating one case keeps the
+    others: ({tc_id: design}, [whole blocks that match no case any more]).
+
+    A block belongs to the case with the same title and text, or, when the text
+    was edited since, to the only case with its title."""
+    designs: Dict[str, str] = {}
+    unmatched: List[str] = []
+    path = lowlevel_path(output_dir, model_name)
+    if not os.path.isfile(path):
+        return designs, unmatched
+
+    def high_level(raw: str) -> str:
+        return " ".join(re.sub(r"\n+---\s*\Z", "", raw.split(LOWLEVEL_HEADER)[0]).split())
+
+    titles = [tc["title"] for tc in test_cases]
+    blocks = [(b["title"], high_level(b["raw"]), re.sub(r"\n+---\s*\Z", "", b["raw"]).rstrip())
+              for b in parse_hlt_file(path)["test_cases"]]
+    left = []
+    for title, text, raw in blocks:
+        tc = next((c for c in test_cases if c["id"] not in designs and c["title"] == title
+                   and high_level(c["raw"]) == text), None)
+        if tc is not None and LOWLEVEL_HEADER in raw:
+            designs[tc["id"]] = raw.split(LOWLEVEL_HEADER, 1)[1].strip()
+        else:
+            left.append((title, raw))
+    for title, raw in left:
+        tc = next((c for c in test_cases if c["title"] == title), None)
+        if tc is not None and titles.count(title) == 1 and tc["id"] not in designs \
+                and LOWLEVEL_HEADER in raw:
+            designs[tc["id"]] = raw.split(LOWLEVEL_HEADER, 1)[1].strip()
+        else:
+            unmatched.append(raw)
+    return designs, unmatched
+
+
 def write_lowlevel_output(output_dir: str, model_name: str, hlt_title: str,
-                          test_cases: List[Dict],
-                          generated: Dict[str, str]) -> str:
+                          test_cases: List[Dict], generated: Dict[str, str],
+                          unmatched: Iterable[str] = ()) -> str:
     """Write '<Model>_LowLevel.md'.
 
     test_cases: parsed cases (each with id/title/raw).
-    generated:  {tc_id: low_level_markdown} for the generated subset.
+    generated:  {tc_id: low_level_markdown} for the generated subset, as
+                clean_generated returned it.
+    unmatched:  earlier blocks that match no case any more, kept at the end.
     The file embeds each high-level case followed by its generated low-level
     design (or a note if not generated). Title derives from the HLT title.
     """
     os.makedirs(output_dir, exist_ok=True)
-    fname = f"{sanitize_filename(model_name)}_LowLevel.md"
-    fpath = os.path.join(output_dir, fname)
+    fpath = lowlevel_path(output_dir, model_name)
 
     out: List[str] = []
     ll_title = hlt_title.replace("Test Case Design", "Low-Level Test Case Design")
@@ -423,10 +396,22 @@ def write_lowlevel_output(output_dir: str, model_name: str, hlt_title: str,
         raw = raw.split(LOWLEVEL_HEADER)[0].rstrip()
         out.append(raw)
         out.append(f"\n\n{LOWLEVEL_HEADER}\n")
-        out.append(clean_generated(generated[tc["id"]]) + "\n")
+        out.append(generated[tc["id"]] + "\n")
+    for block in unmatched:
+        out.append("\n---\n")
+        out.append(block + "\n")
 
-    with open(fpath, "w", encoding="utf-8") as f:
-        f.write("\n".join(out))
+    # Replaced in one step: a crash while writing must not lose the old designs.
+    try:
+        with open(fpath + ".tmp", "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+        os.replace(fpath + ".tmp", fpath)
+    except OSError:
+        try:
+            os.remove(fpath + ".tmp")
+        except OSError:
+            pass
+        raise
     return fpath
 
 

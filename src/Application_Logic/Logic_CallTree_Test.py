@@ -319,7 +319,9 @@ class CallIndex:
         self.callees: Dict[str, Set[str]] = {}
         self.verified: Set[Tuple[str, str]] = set()
         self.known: Set[str] = set()
-        self.has_objects = object_pairs is not None
+        # Calls can be confirmed by .o files or by the linked image (RH850).
+        self.has_objects = object_pairs is not None or bool(
+            (code_map or {}).get("edge_verification"))
         self._alias: Dict[str, str] = {}
 
         functions = (code_map or {}).get("functions") or {}

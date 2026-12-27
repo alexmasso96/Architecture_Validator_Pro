@@ -660,3 +660,12 @@ def test_copied_settings_are_emptied_once_so_builds_follow_the_project(fx):
     fx.db.update_test_build(copied, build_command="make")
     assert tb.adopt_project_settings(fx.db) == 0
     assert fx.db.get_test_build(copied)["build_command"] == "make"
+
+
+def test_preflight_over_two_releases_with_a_warning_about_a_file(fx, monkeypatch):
+    """The warning's list of files took the place of the release names."""
+    ids = [fx.db.create_test_build(r, f"b{r}", fx.db.create_test_project(f"p{r}")) for r in (fx.r1, fx.r2)]
+    monkeypatch.setattr(tb, "changed_originals", lambda *a: [
+        {"src_file_path": "x.c", "injection_id": None, "kind": "changed_file"}])
+    report = tb.preflight(fx.db, fx.store, ids, (), {fx.r1: "R1", fx.r2: "R2"})
+    assert len([w for w in report["warnings"] if "x.c" in w["warning"]]) == 2

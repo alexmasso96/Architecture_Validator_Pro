@@ -197,7 +197,9 @@ def _load_dwarf(parser) -> Tuple[dict, dict, dict]:
 
 def build_code_map(parser, code_index, *, source_root: str,
                    prefer_source_calls: Optional[bool] = None,
-                   object_edges: Optional[set] = None) -> dict:
+                   object_edges: Optional[set] = None,
+                   image_edges: Optional[set] = None,
+                   names_out: Optional[Dict[str, str]] = None) -> dict:
     """
     Join the static C AST index data with DWARF extraction records.
 
@@ -212,6 +214,9 @@ def build_code_map(parser, code_index, *, source_root: str,
     "edge_verification" flag is True. Semantics are one-directional: presence
     CONFIRMS an edge; absence does NOT refute it (intra-TU calls can be
     resolved without a relocation), so unverified edges stay in "calls".
+
+    image_edges: the same kind of pairs, read from the linked image itself
+    (RH850, see elf_parser.image_calls). They confirm calls without any .o file.
 
     Returns a unified CodeMap dictionary:
     {
@@ -307,7 +312,9 @@ def build_code_map(parser, code_index, *, source_root: str,
 
     # 3. Join functions
     joined_functions = {}
-    
+    # linker symbol -> name in the map; ``names_out`` hands it to the caller
+    symbol_names: Dict[str, str] = names_out if names_out is not None else {}
+
     # Track AST functions to join
     ast_funcs = code_index.functions if code_index else {}
     
@@ -361,22 +368,14 @@ def build_code_map(parser, code_index, *, source_root: str,
         # in the source's order, so the call tree reads like the code.
         combined_calls = list(dict.fromkeys(ast_func.calls + dwarf_calls))
 
-        # #6C: which of these edges did the compiler confirm? The object
-        # dataset keys edges by symbol name — try both the source name and
-        # the matched DWARF/symtab name for the caller side.
-        verified = []
-        if object_edges:
-            caller_keys = {ast_name}
-            if dwarf_name:
-                caller_keys.add(dwarf_name)
-            verified = [c for c in combined_calls
-                        if any((k, c) in object_edges for k in caller_keys)]
+        # The compiler's edges use the symbol's name; the map uses the source's.
+        if dwarf_name and dwarf_name != ast_name:
+            symbol_names[dwarf_name] = ast_name
 
         joined_functions[ast_name] = {
             "address": address,
             "size": size,
             "calls": combined_calls,
-            "verified_calls": verified,
             "file": ast_func.relpath,
             "line_start": ast_func.line_start,
             "signature": ast_func.signature,
@@ -399,14 +398,13 @@ def build_code_map(parser, code_index, *, source_root: str,
             name_to_use = norm_demangled if "::" in norm_demangled else mangled_name
             
             dwarf_calls = subcalls(mangled_name)
+            if name_to_use != mangled_name:
+                symbol_names[mangled_name] = name_to_use
 
             joined_functions[name_to_use] = {
                 "address": df["address"],
                 "size": df["size"],
                 "calls": dwarf_calls,
-                "verified_calls": (
-                    [c for c in dwarf_calls if (mangled_name, c) in object_edges]
-                    if object_edges else []),
                 "file": "",
                 "line_start": 0,
                 "signature": f"{df['return_type']} {name_to_use}()" if df["return_type"] else f"{name_to_use}()",
@@ -436,13 +434,67 @@ def build_code_map(parser, code_index, *, source_root: str,
         "functions": joined_functions,
         "global_variables": joined_globals,
         "structures": dwarf_structures,
-        # #6C: only render verified/unverified edge styling when a dataset
-        # actually backed the check — otherwise every edge would look
-        # "unverified" for the wrong reason.
-        "edge_verification": object_edges is not None,
         "defines": dict(code_index.defines) if code_index else {},
         "source_parser": getattr(code_index, "source_parser", None) if code_index else None,
     }
     if multi:
         result["components"] = [c for (c, _p, _u, _f) in parts]
+    if image_edges:
+        for name, callees in _by_caller(image_edges, joined_functions, symbol_names).items():
+            joined_functions[name]["image_calls"] = sorted(callees)
+    verify_calls(result, object_edges, symbol_names)
     return result
+
+
+def map_name(name: str, functions: dict, symbol_names: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """The map's own name of a linker symbol; None when the map doesn't have it."""
+    if name in functions:
+        return name
+    found = (symbol_names or {}).get(name)
+    if found is None and name.startswith(("_Z", "?")):
+        found = normalize_cpp_name(demangle_name(name))
+    return found if found in functions else None
+
+
+def _by_caller(pairs, functions: dict, symbol_names: Optional[Dict[str, str]] = None) -> dict:
+    """{caller: {callee}} for the pairs whose two ends the map knows, under the
+    map's own names."""
+    out: Dict[str, set] = {}
+    for caller, callee in pairs:
+        a, b = (map_name(n, functions, symbol_names) for n in (caller, callee))
+        if a and b and a != b:
+            out.setdefault(a, set()).add(b)
+    return out
+
+
+def verify_calls(code_map: dict, object_edges: Optional[set],
+                 symbol_names: Optional[Dict[str, str]] = None, address_refs=()) -> dict:
+    """Mark the calls the compiler confirmed, in place: ``verified_calls`` of
+    each function, and ``edge_verification`` when there was anything to check
+    against (otherwise every call would look unconfirmed for the wrong reason).
+
+    A confirmed call the source scan didn't see (made by a macro, or in
+    generated code) is added to ``calls`` and listed in ``added_calls``. Running
+    this again with another set of objects starts from the source's calls, so it
+    is also how a new object import reaches a Code Map that is already built.
+
+    ``address_refs``: (function, name) of the names a function only takes the
+    address of. That is how a call through a pointer looks, so it confirms a call
+    the source shows, but it's no call by itself: registering a callback looks the
+    same."""
+    functions = code_map.get("functions") or {}
+    confirmed = _by_caller(object_edges or (), functions, symbol_names)
+    addresses = _by_caller(address_refs or (), functions, symbol_names)
+    image = any(f.get("image_calls") for f in functions.values())
+    for name, f in functions.items():
+        added = set(f.pop("added_calls", ()))
+        calls = [c for c in f.get("calls") or () if c not in added]
+        found = confirmed.get(name, set()) | set(f.get("image_calls") or ())
+        found |= addresses.get(name, set()) & set(calls)
+        new = sorted(found - set(calls))
+        f["calls"] = calls + new
+        f["verified_calls"] = [c for c in f["calls"] if c in found]
+        if new:
+            f["added_calls"] = new
+    code_map["edge_verification"] = object_edges is not None or image
+    return code_map

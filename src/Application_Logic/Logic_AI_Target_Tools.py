@@ -18,6 +18,7 @@ written to an audit log.
 from __future__ import annotations
 
 import json
+import time
 from typing import Callable, List, Optional
 
 from . import Logic_Target_Tests as tt
@@ -116,7 +117,7 @@ You can control the real ECU through a debugger (winIDEA) with the target_* tool
 and write architecture test cases that replay without you.
 
 How to work:
-1. Read the code first (get_function, get_call_graph, read_file, search_code).
+1. Read the code first (find_symbols, get_function, find_references, get_call_graph).
 2. Set a breakpoint where the behaviour should happen and run with a timeout.
 3. If it isn't reached, find out why: break at the condition, read the variables,
    resolve macros from the source (#define), and write the variable that changes
@@ -191,6 +192,40 @@ def system_prompt(selected: Optional[dict] = None, allow_writes: bool = False,
     return text
 
 
+class LimitedTarget:
+    """The target as a script the AI tries gets it. With writes off, changing it is
+    refused here, at the last step before the ECU, because a script can spell a
+    write in many ways. ``check`` is called before every step and while waiting,
+    and raises when the script has to stop."""
+
+    _REFUSED = {"write": "target.write", "call_function": "target.call", "flash": "flashing"}
+    _TIDY = {"stop", "clear_breakpoints", "close", "status", "kind"}
+    _SLICE = 0.5
+
+    def __init__(self, backend, allow_writes: bool, check: Callable[[], None]):
+        self._backend, self._allow_writes, self._check = backend, allow_writes, check
+
+    def wait_until_stopped(self, timeout_s: float) -> bool:
+        end = time.monotonic() + timeout_s
+        while True:
+            left = end - time.monotonic()
+            if self._backend.wait_until_stopped(max(0.0, min(self._SLICE, left))):
+                return True
+            self._check()
+            if left <= self._SLICE:
+                return False
+
+    def __getattr__(self, name):
+        if name not in self._TIDY:
+            self._check()
+        if name in self._REFUSED and not self._allow_writes:
+            def refuse(*_a, **_k):
+                raise TargetError(f"{self._REFUSED[name]} changes the target and memory writes "
+                                  "are off. Ask the user to switch on 'Allow memory writes'.")
+            return refuse
+        return getattr(self._backend, name)
+
+
 class TargetToolExecutor:
     """Runs the target tools and hands everything else to the code tools."""
 
@@ -199,8 +234,12 @@ class TargetToolExecutor:
                  allow_flash: bool = False,
                  release_id=None, model_id=None,
                  on_change: Optional[Callable[[Optional[int]], None]] = None,
-                 audit: Optional[Callable[[dict], None]] = None):
+                 audit: Optional[Callable[[dict], None]] = None,
+                 stop_check: Callable[[], bool] = lambda: False,
+                 test_timeout_s: float = 120.0):
         self.base = base
+        self.stop_check = stop_check
+        self.test_timeout_s = test_timeout_s
         self.get_backend = get_backend
         self.db = db
         self.user = user
@@ -211,6 +250,12 @@ class TargetToolExecutor:
         self.model_id = model_id
         self.on_change = on_change or (lambda _id: None)
         self.audit = audit or (lambda _e: None)
+
+    def forget(self) -> None:
+        """See ToolExecutor.forget. Target reads are never treated as repeats:
+        the value may have changed."""
+        if hasattr(self.base, "forget"):
+            self.base.forget()
 
     def execute(self, name: str, args: dict) -> str:
         args = args or {}
@@ -342,7 +387,24 @@ class TargetToolExecutor:
             return ("ERROR: the script changes the target (target.write or target.call) "
                     "and memory writes are off. Ask the user to switch on 'Allow memory "
                     "writes'.")
-        r = tt.execute(code, self._b())
+        backend = self._b()
+        end = time.monotonic() + self.test_timeout_s
+        late = [False]
+
+        def check(_line=None):
+            if self.stop_check():
+                raise tt.StopRequested()
+            if time.monotonic() > end:
+                late[0] = True
+                raise tt.StopRequested()
+        r = tt.execute(code, LimitedTarget(backend, self.allow_writes, check), on_line=check)
+        if r["verdict"] == tt.VERDICT_STOPPED:
+            try:
+                backend.stop()               # it may have been running
+            except TargetError:
+                pass
+            if late[0]:
+                r["message"] = f"Stopped after {self.test_timeout_s:g} s, the time limit for a test."
         return json.dumps({"verdict": r["verdict"], "message": r["message"],
                            "expectations": r["expectations"],
                            "steps": r["steps"][-30:]}, default=str)

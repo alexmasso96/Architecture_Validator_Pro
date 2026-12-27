@@ -115,7 +115,7 @@ Click in the editor's gutter to set breakpoints, then click **🐞 Debug**. The 
 
 ## The AI
 
-The AI in the right pane has the usual code tools and also controls the target: it can set breakpoints, run with a timeout, step, read the call stack and variables, and try a script. It can also stop on a read or write of a variable, read a caller's arguments, look up a symbol, read registers and memory, and check that the ECU runs the program winIDEA is set up to download. For example:
+The AI in the right pane has the same code tools as [AI Chat](08-advanced-ai-chat.md) and also controls the target: it can set breakpoints, run with a timeout, step, read the call stack and variables, and try a script. It can also stop on a read or write of a variable, read a caller's arguments, look up a symbol, read registers and memory, and check that the ECU runs the program winIDEA is set up to download. For example:
 
 - *"Generate a test that Com_SendSignal is reached from main."*
 - *"How can I test requirement REQ-123 on the ECU?"*
@@ -131,6 +131,7 @@ Safety:
 - The AI has no erase or option-byte tools, and every run has a time limit.
 - If a condition can't change while the ECU runs, the AI tells you a rebuild is needed instead of working around it. This covers an `#if`, a constant the compiler folded away, and code missing from the binary. A [Test Build](12-test-builds.md) with the right define is the way to test it.
 - Every action the AI takes on the target is logged.
+- The bar above the conversation shows the account's credits and what this conversation used, and the ring above the text box how full the context window is, both as in AI Chat.
 
 ## Connection settings
 
@@ -139,12 +140,37 @@ Open them at the bottom of the left pane. They're saved for you on this computer
 | Setting | |
 |---|---|
 | **Target** | **winIDEA**, or **Simulator** to try the view without an ECU. |
-| **winIDEA folder** | The winIDEA installation. Its own `isystem.connect` SDK is used, so the SDK always matches winIDEA (9.21.110–9.21.121 and newer). |
+| **winIDEA folder** | The winIDEA installation. Its own `isystem.connect` SDK is used, so the SDK always matches winIDEA. The app needs an SDK built for Python 3.14, which winIDEA 9.21.408 and newer have. See [below](#when-the-sdk-doesnt-load) for an older one. |
 | **Workspace** | The winIDEA workspace. Leave it empty to use the instance you used last. |
 | **Probe symbol** | A symbol the connection check reads to prove memory access works (`main` by default). |
 | **Test timeout** | How long one test may run, not counting debug pauses. |
 
 **Check connection** runs the same checks as a test run and lists each result.
+
+### When the SDK doesn't load
+
+Each `isystem.connect` SDK is compiled for certain Python versions, and the app runs on Python 3.14. When they don't fit, the connection check says which versions the SDK has. Get the SDK that matches your winIDEA into a folder of its own, on any PC with Python:
+
+```
+pip install --target C:\winidea-sdk --platform win_amd64 --python-version 3.14 --only-binary=:all: isystem.connect==<your winIDEA version>
+```
+
+Then choose that folder as the **winIDEA folder**.
+
+## Logs
+
+Set a **Target Tests log folder** in **Preferences → Paths** to record what happens. Each connection check, run, debug session and AI answer then writes a text file into a folder per day:
+
+| File | What's in it |
+|---|---|
+| `…_connection-check.log` | The versions, which parts of the SDK are there, and each check. |
+| `…_run_TT-0001.log` | The script, every call to winIDEA with its reply and duration, and the result with its steps. |
+| `…_debug.log` | The same for a debug session, with each pause. |
+| `…_ai-connection.log` | Every call to winIDEA the AI caused. |
+| `…_ai-answer.log` | The instructions, the conversation, each tool call with its full result, and the answer. |
+| `….crash.txt` | Only when the debugger's own code crashed: where. |
+
+A call is written before it's made, so if winIDEA hangs, the last line shows where. The files are plain text and aren't encrypted. They hold test scripts, variable values, and code the AI read. Empty the setting to stop logging.
 
 > ⚠ **Stopping a live ECU.** While the target is stopped at a breakpoint, watchdogs, OS deadlines and bus timeouts keep counting. Use a debug build with the watchdog off, for example a [Test Build](12-test-builds.md).
 

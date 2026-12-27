@@ -14,7 +14,7 @@ The **Change Log** shows what changed in the source between two releases — bot
 
 - **File list (left)** — every changed C/H file with a badge: **A** added, **M** modified, **D** deleted. Click one to open its diff.
 - **Diff pane (centre)** — the old release on the left and the new one on the right, reconstructed from the stored release diff, with **synchronized scrolling** and git-style highlighting (removed lines red, added lines green, aligned so changes line up).
-- **AI Summary (collapsible)** — a plain-language summary of the selected file's changes, generated on request (requires a connected provider and uses tokens).
+- **AI Summary (collapsible)** — a change log for the whole release diff, written by the AI model you choose. It needs a connected provider and uses tokens.
 
 ## Computing the diff
 
@@ -27,7 +27,7 @@ The stored diffs are reused here and are also available to the [AI Chat](08-adva
 1. Make sure both releases have their **source imported** (see [Releases & Baselines](04-releases-and-baselines.md)).
 2. Choose the previous release and **Compute Release Diff**.
 3. Browse the changed files and review the side-by-side diff.
-4. Optionally expand **AI Summary** for a human-readable description to attach to your release record.
+4. Optionally choose a model under **AI Summary** and click **Write summary**. The AI gets the changes, reads the code around them, and writes what changed, which interfaces are affected and what is worth testing. Check it before you attach it to your release record. A new diff needs a new summary.
 
 ---
 

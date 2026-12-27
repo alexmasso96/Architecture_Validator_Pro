@@ -22,12 +22,16 @@ Pure module: no DB, no HTTP.
 from __future__ import annotations
 
 import ast
+import functools
 import glob
 import importlib
 import os
+import re
 import sys
 import time
 from typing import Callable, Dict, List, Optional
+
+from .Logic_Target_Log import TargetLog, sdk_inventory, traced
 
 # A check result: ok True = passed, False = failed, None = not checked.
 Check = Dict[str, object]
@@ -187,19 +191,53 @@ def _sdk_paths(winidea_dir: str) -> List[str]:
     return found
 
 
-def load_sdk(winidea_dir: str = "", importer: Callable = importlib.import_module):
+def _python_versions(path: str) -> List[str]:
+    """The Python versions ('3.12') an SDK folder has a compiled part for."""
+    found = set()
+    for pattern in ("*.pyd", "*.so"):
+        for f in glob.glob(os.path.join(path, "isystem", "**", pattern), recursive=True):
+            m = re.search(r"(?:cp|cpython-|python|_)3(\d{1,2})", os.path.basename(f))
+            if m:
+                found.add(int(m[1]))
+    return [f"3.{n}" for n in sorted(found)]
+
+
+def _why_not(path: str, e: Exception) -> str:
+    """Why an SDK folder couldn't be used, with what to do when the reason is
+    the Python version: each winIDEA's SDK is compiled for certain ones."""
+    mine = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    has = _python_versions(path)
+    text = f"{path}: {type(e).__name__}: {e}"
+    if has and mine not in has:
+        text += (f" — this SDK is built for Python {', '.join(has)}, and the app runs on {mine}. "
+                 f"Install the SDK version that matches your winIDEA for Python {mine} into a "
+                 "folder of its own (pip install --target <folder> isystem.connect==<version>) "
+                 "and choose that folder as the winIDEA folder")
+    return text
+
+
+def load_sdk(winidea_dir: str = "", importer: Callable = importlib.import_module,
+             log: Optional[TargetLog] = None):
     """``(module, where)`` for ``isystem.connect``: the installation's copy first,
     then the Python environment's. Raises ``TargetUnavailable`` when neither
     imports (always so on Linux and macOS)."""
     errors = []
-    for path in _sdk_paths(winidea_dir):
+    log = log or TargetLog()
+    paths = _sdk_paths(winidea_dir)
+    log.write("SDK", f"looking for isystem.connect under {winidea_dir or '(no winIDEA folder set)'}: "
+                     f"{', '.join(paths) or 'no isystem folder there'}")
+    if winidea_dir and not paths:
+        errors.append(f"{winidea_dir}: no isystem folder in it")
+    for path in paths:
         sys.path.insert(0, path)
         try:
             for name in [m for m in sys.modules if m == "isystem" or m.startswith("isystem.")]:
                 del sys.modules[name]
             return importer("isystem.connect"), path
         except Exception as e:  # noqa: BLE001 — try the next place
-            errors.append(f"{path}: {e}")
+            log.error(f"Loading {path} (built for Python "
+                      f"{', '.join(_python_versions(path)) or '?'})", e)
+            errors.append(_why_not(path, e))
         finally:
             try:
                 sys.path.remove(path)
@@ -208,6 +246,7 @@ def load_sdk(winidea_dir: str = "", importer: Callable = importlib.import_module
     try:
         return importer("isystem.connect"), "python environment"
     except Exception as e:  # noqa: BLE001
+        log.error("Loading isystem.connect from the Python environment", e)
         errors.append(f"python environment: {e}")
     raise TargetUnavailable(
         "winIDEA's isystem.connect SDK could not be loaded"
@@ -235,11 +274,12 @@ class WinIdeaBridge(TargetBackend):
     kind = "winidea"
 
     def __init__(self, workspace: str = "", winidea_dir: str = "",
-                 probe: str = DEFAULT_PROBE, sdk=None):
+                 probe: str = DEFAULT_PROBE, sdk=None, log: Optional[TargetLog] = None):
         self.workspace = workspace
         self.winidea_dir = winidea_dir
         self.probe = probe or DEFAULT_PROBE
-        self.ic = sdk
+        self.log = log or TargetLog()
+        self.ic = traced(sdk, self.log) if sdk is not None else None
         self.sdk_where = "given" if sdk is not None else ""
         self.cmgr = None
         self.dbg = None
@@ -251,7 +291,12 @@ class WinIdeaBridge(TargetBackend):
     # -- connection -------------------------------------------------------
     def connect(self) -> None:
         if self.ic is None:
-            self.ic, self.sdk_where = load_sdk(self.winidea_dir)
+            sdk, self.sdk_where = load_sdk(self.winidea_dir, log=self.log)
+            self.log.write("SDK", f"loaded from {self.sdk_where}: "
+                                  f"{getattr(sdk, '__file__', '?')}")
+            if self.log:
+                self.log.write("SDK", "what the app needs from it:\n" + sdk_inventory(sdk))
+            self.ic = traced(sdk, self.log)
         ic = self.ic
         try:
             self.cmgr = ic.ConnectionMgr()
@@ -367,9 +412,14 @@ class WinIdeaBridge(TargetBackend):
     def clear_breakpoints(self) -> None:
         self._call("Clearing breakpoints",
                    lambda: _first(self.dbg, ("deleteAll", "deleteAllBPs")))
-        if self._data_bps:
-            self._call("Clearing data breakpoints", self.bpc.deleteAllHWBP)
-            self._data_bps = False
+        # Also those an earlier connection left. Only failing to clear our own is
+        # an error: an older SDK, or a target without them, has none to clear.
+        try:
+            self._call("Clearing data breakpoints", lambda: self.bpc.deleteAllHWBP())
+        except TargetError:
+            if self._data_bps:
+                raise
+        self._data_bps = False
 
     def set_data_breakpoint(self, variable: str, access: str = "write") -> None:
         """``CBreakpointController.setHWBP``: any address of the variable, no
@@ -534,6 +584,25 @@ class WinIdeaBridge(TargetBackend):
         TO CONFIRM on an ECU: winIDEA is taken to list the current frame first.
         """
         return list(reversed([_frame_name(f) for f in self._stack_frames()]))
+
+
+def _needs_sdk(fn):
+    """A part of the SDK that this winIDEA version doesn't have ends in an error
+    that says so, not in a bug in the app."""
+    @functools.wraps(fn)
+    def run(self, *args, **kw):
+        try:
+            return fn(self, *args, **kw)
+        except AttributeError as e:
+            self.log.error(fn.__name__, e)
+            raise TargetError(f"This winIDEA version's SDK can't do that ({e}).") from e
+    return run
+
+
+for _n in ("connect", "reset", "set_breakpoint", "clear_breakpoints", "set_data_breakpoint", "run",
+           "stop", "status", "read", "read_frame", "symbol_info", "verify_image", "read_memory",
+           "read_register", "call_function", "flash", "write", "step", "call_stack"):
+    setattr(WinIdeaBridge, _n, _needs_sdk(getattr(WinIdeaBridge, _n)))
 
 
 def _value_text(v) -> str:
@@ -829,7 +898,9 @@ class SimulatedTarget(TargetBackend):
 
     def call_stack(self) -> List[str]:
         if self._where is None or self._state != "stopped":
-            raise TargetError("The target is running; stop it to read the call stack.")
+            raise TargetError("The target is stopped outside any known function, so it has no call "
+                              "stack." if self._state == "stopped" else
+                              "The target is running; stop it to read the call stack.")
         return list(self._where[4])
 
     def registers(self) -> Dict[str, str]:
@@ -864,7 +935,8 @@ def make_backend(config: dict) -> TargetBackend:
     if kind == "winidea":
         return WinIdeaBridge(workspace=config.get("workspace", ""),
                              winidea_dir=config.get("winidea_dir", ""),
-                             probe=config.get("probe", DEFAULT_PROBE))
+                             probe=config.get("probe", DEFAULT_PROBE),
+                             log=TargetLog(config.get("log_file", "")))
     raise TargetError(f"Unknown target kind: {kind}")
 
 

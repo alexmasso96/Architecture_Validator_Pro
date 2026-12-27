@@ -9,6 +9,7 @@ but are filtered out of the source/release pickers (``selectable``). Baseline
 """
 from __future__ import annotations
 
+import json
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -468,7 +469,7 @@ def set_compare_release(body: CompareReleaseBody,
 # ---------------------------------------------------------------------------
 class ImportObjectsBody(BaseModel):
     obj_dir: str
-    include_glob: str = "**/*.o"
+    include_glob: str = ""      # empty: .o and .obj
     exclude_globs: str = ""
 
 
@@ -494,20 +495,38 @@ def import_release_objects(release_id: int, body: ImportObjectsBody,
 @router.get("/{release_id}/objects")
 def release_objects_summary(release_id: int,
                             state: AppState = Depends(get_state)) -> dict:
+    from Application_Logic.Logic_Object_Import import REPORT_KEY, object_links
+
     def go():
         db = state.require_open()
+        old = db.has_release_objects(release_id) and object_links(db, release_id)[2]
         return {"release_id": release_id,
                 "config": db.get_release_object_config(release_id),
-                "summary": db.get_release_object_summary(release_id)}
+                "summary": db.get_release_object_summary(release_id),
+                "outdated": old,
+                "report": ("! These objects were read by an older version of the app. Import them "
+                           "again to see every link.\n\n" if old else "")
+                + (db.get_meta(f"{REPORT_KEY}:{release_id}") or "")}
     return _guard(go)
 
 
 @router.delete("/{release_id}/objects")
 def drop_release_objects(release_id: int, state: AppState = Depends(get_state),
                          bus: EventBus = Depends(get_bus)) -> dict:
+    from Application_Logic.Logic_Code_Map import verify_calls
+    from Application_Logic.Logic_Code_Map_Tab import map_lock
+    from Application_Logic.Logic_Object_Import import REPORT_KEY, VERSION_KEY
+
     def go():
         db = state.require_edit()
-        db.delete_release_objects(release_id)
+        with map_lock:
+            db.delete_release_objects(release_id)
+            db.set_meta(f"{REPORT_KEY}:{release_id}", "")
+            db.set_meta(f"{VERSION_KEY}:{release_id}", "")
+            code_map = db.get_release_code_map(release_id)
+            if code_map and code_map.get("functions"):
+                verify_calls(code_map, None)       # the links those objects confirmed go too
+                db.save_release_code_map(json.dumps(code_map), release_id=release_id)
         db.commit()
         bus.publish("db-changed",
                     {"reason": "objects-dropped", "release_id": release_id})

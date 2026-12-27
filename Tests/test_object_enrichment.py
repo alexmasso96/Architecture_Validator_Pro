@@ -89,9 +89,18 @@ def test_data_refs_name_each_variable(tmp_path, target, flags):
     refs, edges = _references(path)
     # Only the variables each function really touches, so a neighbour never shows.
     assert refs == {("write_macro", "g_global"), ("set_first", "s_first"),
-                    ("set_second", "s_second"), ("read_table", "g_table")}
-    # Undefined data looks like any other extern, so it stays with the call edges.
-    assert edges == {("get_extern", "g_extern")}
+                    ("set_second", "s_second"), ("read_table", "g_table"),
+                    # Undefined, so its kind is unknown, but nothing calls it.
+                    ("get_extern", "g_extern")}
+    assert edges == set()
+
+
+@pytest.mark.parametrize("target", ["armv7-none-eabi", "thumbv7em-none-eabi"])
+def test_registering_a_callback_is_no_call(tmp_path, target):
+    source = ("void cb(void); void reg(void (*f)(void)); void other(void);\n"
+              "void init(void) { reg(cb); }\nvoid run(void) { other(); }\n")
+    refs, edges = _references(_compile(tmp_path, "cb.o", [f"--target={target}", "-O2"], source=source))
+    assert edges == {("init", "reg"), ("run", "other")} and refs == {("init", "cb")}
 
 
 def test_thumb_call_in_the_first_instruction_is_its_own_function(tmp_path):
@@ -387,3 +396,39 @@ def test_lto_object_recorded_as_failed_not_fatal(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("args,call", [(["--target=aarch64-none-elf"], True), (["--target=x86_64-none-elf"], True),
+                                       (["--target=x86_64-none-elf", "-fPIC"], True)])
+def test_a_callback_is_no_call_on_other_processors(tmp_path, args, call):
+    source = "void cb(void); void reg(void (*f)(void)); void init(void) { reg(cb); reg(0); }\n"
+    refs, edges = _references(_compile(tmp_path, "cb.o", [*args, "-O2"], source=source))
+    assert edges == {("init", "reg")} and ("init", "cb") in refs
+
+
+def test_inlined_calls_of_functions_with_one_name(tmp_path):
+    from Application_Logic import Logic_Object_Import as oi
+    folder = tmp_path / "o"
+    folder.mkdir()
+    for n in "AB":
+        _compile(folder, f"{n}.o", ["-O2", "-g", "-ffunction-sections"], source=f"""
+int g{n}; extern int v;
+static inline __attribute__((always_inline)) void {n}_Out(int x) {{ for (int i = 0; i < x; i++) g{n} += i * v; }}
+static __attribute__((noinline)) void process(int x) {{ {n}_Out(x); g{n}++; }}
+void {n}_Main(int x) {{ process(x); process(x + 1); }}
+""")
+    imp = oi.read_objects(folder, oi.find_objects(folder))
+    assert imp.ambiguous == ["process"]
+    assert {("A_Main", "process"), ("B_Main", "process")} <= imp.pairs()
+    assert not {p for p in imp.pairs() if p[0] == "process"}
+
+
+def test_a_replaced_weak_function_leaves_nothing(tmp_path):
+    from Application_Logic import Logic_Object_Import as oi
+    folder = tmp_path / "o"
+    folder.mkdir()
+    old = "static inline __attribute__((always_inline)) void Old(int x) { for (int i = 0; i < x; i++) g += i * x; }"
+    _compile(folder, "a.o", ["-O2", "-g"], source=f"volatile int g; void Gone(void); {old}\n"
+             "__attribute__((weak)) void Handler(int x) { Old(x); Gone(); }")
+    _compile(folder, "b.o", ["-O2", "-g"], source="void S1(void); void Handler(int x) { S1(); }")
+    assert oi.read_objects(folder, oi.find_objects(folder)).pairs() == {("Handler", "S1")}

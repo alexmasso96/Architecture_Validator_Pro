@@ -148,7 +148,7 @@ class _TxnSerializedConnection:
 # deliberately excluded — they must be readable before the cipher exists.
 ENCRYPTED_META_KEYS = frozenset({
     "ai_prompt", "ai_rules_md", "mind_map_prompt", "mind_map_rules",
-    "chat_rules", "ai_requirements_context",
+    "chat_rules", "ai_requirements_context", "ai_change_logs",
     "inject_build_command", "inject_build_cwd", "inject_clean_command",
 })
 
@@ -2403,6 +2403,44 @@ class ProjectDatabase:
                  self._enc_text("D", line_below_code),
                  self._enc_text("D", injected_code), int(offset_lines), ts))
             return int(cur.lastrowid)
+
+    def replace_test_project_import(self, test_project_id: int, old_hooks: list, old_files: list,
+                                    hooks: list, files: list, meta_key: str, meta) -> list:
+        """Swap what an earlier import of integrated sources made for a new one,
+        as one step. ``files`` are ``(rel_path, text, base_hash)``; ``meta(ids)``
+        gives the text to remember the import by. Returns the new hooks' ids."""
+        ts = self._now_iso()
+        ids = []
+        with self._conn:
+            self._conn.executemany(
+                "DELETE FROM test_code_injections WHERE id=? AND test_project_id=?",
+                [(i, test_project_id) for i in old_hooks])
+            self._conn.executemany(
+                "DELETE FROM test_project_files WHERE test_project_id=? AND rel_path=?",
+                [(test_project_id, p) for p in old_files])
+            for h in hooks:
+                cur = self._conn.execute(
+                    "INSERT INTO test_code_injections "
+                    "(test_project_id, src_file_path, function_name, line_above_code, "
+                    " line_below_code, injected_code, offset_lines, created_at) "
+                    "VALUES (?,?,?,?,?,?,0,?)",
+                    (test_project_id, h["src_file_path"], h["function_name"],
+                     self._enc_text("D", h["line_above_code"]),
+                     self._enc_text("D", h["line_below_code"]),
+                     self._enc_text("D", h["injected_code"]), ts))
+                ids.append(int(cur.lastrowid))
+            for rel_path, text, base_hash in files:
+                data = text.encode("utf-8", errors="replace")
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO test_project_files "
+                    "(test_project_id, rel_path, content_gzip, size, ext, base_hash) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (test_project_id, rel_path, self._enc_blob("D", gzip.compress(data)),
+                     len(data), os.path.splitext(rel_path)[1].lower(), base_hash))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)",
+                (meta_key, meta(ids)))
+        return ids
 
     def update_injection(self, injection_id: int, **fields) -> None:
         """Update any subset of {function_name, src_file_path, line_above_code,

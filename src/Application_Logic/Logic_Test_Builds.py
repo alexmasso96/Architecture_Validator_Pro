@@ -96,9 +96,13 @@ def clean_lock_status(db, release_id: int, release_name: str = "") -> dict:
 # Hooked source
 # ----------------------------------------------------------------------
 def render_hooked_files(db, provider, test_project_id: int,
-                        mode: str = "modified") -> tuple:
+                        mode: str = "modified", source_dir: str = "") -> tuple:
     """Returns ``({rel_path: text}, conflicts)`` for a test project on the
-    release ``provider`` reads from. The release doesn't need to be active."""
+    release ``provider`` reads from. The release doesn't need to be active.
+
+    An imported file that isn't UTF-8 lost its special characters. They're taken
+    from the file in ``source_dir``; when that one is different, the file is
+    listed as a conflict of the kind ``encoding``."""
     by_file: dict = {}
     for inj in db.list_injections(test_project_id):
         by_file.setdefault(inj["src_file_path"], []).append(inj)
@@ -113,11 +117,20 @@ def render_hooked_files(db, provider, test_project_id: int,
                              for h in by_file.get(rel_path, ()))
             return
         hooks = by_file.get(rel_path)
+        exact = None
+        if "\ufffd" in text:
+            exact = project_files.exact_text(source_dir, rel_path, text)
+            if exact is None:
+                conflicts.append({"src_file_path": rel_path, "injection_id": None,
+                                  "kind": "encoding"})
         if hooks:
-            text, results = injection.apply_injections(text, hooks)
+            text, results = injection.apply_injections(text, hooks, exact)
             conflicts.extend(
-                {"src_file_path": rel_path, "injection_id": r["injection_id"]}
+                {"src_file_path": rel_path, "injection_id": r["injection_id"],
+                 **({"reason": r["reason"]} if r["reason"] else {})}
                 for r in results if not r["applied"])
+        elif exact is not None:
+            text = exact
         files[rel_path] = text
 
     if mode == "modified":
@@ -131,6 +144,8 @@ def render_hooked_files(db, provider, test_project_id: int,
         text = db.read_test_project_file(test_project_id, f["rel_path"])
         if text is not None:
             files[f["rel_path"]] = text
+            conflicts = [c for c in conflicts if c.get("kind") != "encoding"
+                         or c["src_file_path"] != f["rel_path"]]
             # The helper replaces the whole file, so that file's hooks are lost.
             conflicts.extend({"src_file_path": f["rel_path"], "injection_id": h["id"]}
                              for h in by_file.get(f["rel_path"], ()))
@@ -146,11 +161,17 @@ def changed_originals(db, test_project_id: int, source_dir: str) -> list:
             if project_files.original_changed(source_dir, f["rel_path"], f["base_hash"])]
 
 
-def write_source_file(out_dir: str, rel_path: str, text: str) -> str:
+def write_source_file(out_dir: str, rel_path: str, text: str, source_dir: str = "") -> str:
+    """Writes the text in the encoding of the file it stands for, which is the
+    one in ``source_dir``."""
     target = os.path.join(out_dir, rel_path.replace("/", os.sep))
+    try:
+        original = project_files.read_bytes(source_dir, rel_path) if source_dir else None
+    except project_files.ProjectFileError:
+        original = None
     os.makedirs(os.path.dirname(target) or out_dir, exist_ok=True)
-    with open(target, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
+    with open(target, "wb") as f:
+        f.write(project_files.encode_like(text, original))
     return target
 
 
@@ -188,7 +209,7 @@ class SourceSnapshot:
             json.dump({"source_dir": source_dir, "entries": entries}, f)
         os.replace(temp, self.journal_path)
         for rel_path, text in files.items():
-            write_source_file(source_dir, rel_path, text)
+            write_source_file(source_dir, rel_path, text, source_dir)
 
     def restore(self) -> None:
         """Puts the source folder back. Safe to repeat after being interrupted."""
@@ -510,16 +531,30 @@ def preflight(db, store: BinaryStore, build_ids: list, overridden_releases: tupl
             if hooks and provider is None:
                 problem(item, "Hooks can't be applied without the release's source.")
             elif hooks:
-                _, conflicts = render_hooked_files(db, provider, build["test_project_id"])
+                _, conflicts = render_hooked_files(db, provider, build["test_project_id"],
+                                                   source_dir=build["source_dir"])
+                lost = [c for c in conflicts if c.get("kind") == "encoding"]
+                conflicts = [c for c in conflicts if c.get("kind") != "encoding"]
                 if conflicts:
-                    problem(item, f"{len(conflicts)} hook(s) don't resolve on this release.")
+                    changed = sum(c.get("reason") == "changed" for c in conflicts) // 2
+                    problem(item, f"{len(conflicts)} hook(s) don't resolve on this release."
+                            + (f" {changed} of them replace lines that this release changed: "
+                               "delete those, or import the integrated sources again."
+                               if changed else ""))
+                if lost:
+                    listed = ", ".join(c["src_file_path"] for c in lost[:5])
+                    warnings.append({"build_name": item["build_name"],
+                                     "warning": "These files hold special characters that aren't "
+                                                f"UTF-8, and they'd be lost: {listed}. The files in "
+                                                "the source folder aren't the ones imported into "
+                                                "the release. Import its source again."})
             stale = changed_originals(db, build["test_project_id"], build["source_dir"]) \
                 if build.get("test_project_id") else []
             if stale:
-                names = ", ".join(c["src_file_path"] for c in stale)
+                listed = ", ".join(c["src_file_path"] for c in stale)
                 warnings.append({"build_name": item["build_name"],
                                  "warning": "The original changed since these files were "
-                                            f"changed for the test project: {names}. The "
+                                            f"changed for the test project: {listed}. The "
                                             "build replaces it with the test project's copy."})
         if scope_id:
             needed += db.get_build_manifest_size(scope_id)
@@ -790,7 +825,8 @@ def _build_one(ctx: RunContext, item: dict, snapshot: SourceSnapshot) -> None:
             finish(ITEM_SKIPPED, "The release's source isn't imported, so its hooks "
                                  "can't be applied.")
             return
-        files, conflicts = render_hooked_files(db, provider, build["test_project_id"])
+        files, conflicts = render_hooked_files(db, provider, build["test_project_id"],
+                                               source_dir=build["source_dir"])
         # Before the files are written: afterwards the folder holds the copies.
         conflicts += changed_originals(db, build["test_project_id"], build["source_dir"])
         snapshot.apply(build["source_dir"], files)

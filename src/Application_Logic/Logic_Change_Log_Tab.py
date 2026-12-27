@@ -5,6 +5,7 @@ Phase 0 (pywebview migration): Qt-free. The Qt tab controller lives in
 UI/tab_change_log.py and calls into these functions; after Phase 1 the
 FastAPI `changelog` router does the same.
 """
+import json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -108,43 +109,70 @@ def run_release_diff(db_path, cur_rid, prev_rid, cipher=None):
             pass
 
 
-def build_changelog_prompt(diffs, active_model_name, max_diff_len=MAX_PROMPT_DIFF_LEN):
-    """Builds the LLM prompt for the AI change log from computed diffs,
-    truncating the combined unified-diff content at ``max_diff_len``."""
-    diff_texts = []
-    total_len = 0
+META_CHANGE_LOGS = "ai_change_logs"      # {model id: {diff_hash, text, model, at}}
 
+CHANGE_LOG_RULES = """You are a senior embedded software engineer writing the change log of a release for reviewers who work to ASPICE and ISO 26262.
+
+- Describe what changed in behaviour, not line by line: functions added, removed or changed, conditions, limits, timing, data, and interfaces between modules.
+- Name functions, variables and values exactly as the code has them. Never invent any, and never guess a reason the code doesn't show.
+- Look up what you need to judge an effect, such as who calls a changed function. Say so when an effect can't be told from the code.
+
+Answer in Markdown with these sections, leaving out an empty one:
+## Summary (2 to 4 sentences)
+## Changes (grouped by module, one bullet per change)
+## Interfaces (changed signatures, shared variables and ports)
+## Worth testing (what a reviewer should check, and why)"""
+
+
+def _counts(diff: str):
+    lines = [l for l in diff.splitlines() if not l.startswith(("+++", "---"))]
+    return (sum(l.startswith("+") for l in lines), sum(l.startswith("-") for l in lines))
+
+
+def build_changelog_prompt(diffs, active_model_name, max_diff_len=MAX_PROMPT_DIFF_LEN,
+                           can_look_up=False, release=""):
+    """The request for a change log. Every changed file is listed with its size;
+    the diffs follow as far as they fit, the small ones first, because a big
+    generated file would otherwise use up the room of all the others."""
+    listed = []
+    shown = {}
+    left = max_diff_len
+    for d in sorted(diffs, key=lambda d: len(d["unified_diff"] or "")):
+        text = d["unified_diff"] or ""
+        if len(text) <= left:
+            shown[d["file_path"]] = text
+            left -= len(text)
     for d in diffs:
-        header = f"\n--- File: {d['file_path']} ({d['status']}) ---\n"
-        content = d["unified_diff"]
-        if total_len + len(header) + len(content) > max_diff_len:
-            diff_texts.append(header + "(unified diff content truncated for token limits...)")
-            break
-        diff_texts.append(header + content)
-        total_len += len(header) + len(content)
-
-    diffs_combined = "".join(diff_texts)
-
-    return (
-        f"Analyze the following software source code differences for the architecture model '{active_model_name}'.\n"
-        f"Generate a professional, structured software change log suited for automotive/embedded standards (e.g. ASPICE, ISO 26262).\n"
-        f"Summarize what was added, modified, or deleted, highlighting potential side-effects, safety-critical function changes, "
-        f"and interface impacts.\n\n"
-        f"--- Code Differences ---\n"
-        f"{diffs_combined}"
-    )
+        plus, minus = _counts(d["unified_diff"] or "")
+        listed.append(f"- {d['file_path']} ({d['status']}, +{plus} -{minus})"
+                      + ("" if d["file_path"] in shown else " — diff not included below"))
+    missing = len(diffs) - len(shown)
+    parts = [f"Write the change log for the architecture model '{active_model_name}'"
+             + (f", release '{release}'." if release else "."),
+             f"# CHANGED FILES ({len(diffs)})\n" + "\n".join(listed)]
+    if missing:
+        parts.append(f"{missing} file(s) are too large to include. " + (
+            "Read them with get_diff before you write about them." if can_look_up else
+            "Say in the summary that their content wasn't reviewed."))
+    parts.append("# DIFFS\n" + "\n".join(f"--- {p} ---\n{shown[p]}"
+                                        for p in (d["file_path"] for d in diffs) if p in shown))
+    return "\n\n".join(parts)
 
 
-def generate_ai_changelog(provider_id, model, prompt):
-    """Generates the AI change log synchronously (call from a worker thread).
-    Returns the response text; raises on provider failure."""
-    from Application_Logic import Logic_AI_Providers as providers
+def read_change_log(db, model_id, diff_hash) -> dict:
+    """The AI change log of a model's current diff: ``{text, model, at}`` or {}.
+    One that was written about another diff isn't shown."""
+    try:
+        entry = json.loads(db.get_meta(META_CHANGE_LOGS) or "{}").get(str(model_id)) or {}
+    except ValueError:
+        return {}
+    return entry if entry.get("diff_hash") == diff_hash else {}
 
-    # NB: providers' `Message` is a type alias (Dict[str, str]), NOT a class —
-    # calling Message(...) raised "Type Dict cannot be instantiated". Messages
-    # are plain dicts.
-    messages = [
-        {"role": "system", "content": "You are a senior software engineer and ASPICE auditor."},
-        {"role": "user", "content": prompt},
-    ]
-    return providers.generate(provider_id, model, messages)
+
+def save_change_log(db, model_id, diff_hash, text, model, at) -> None:
+    try:
+        logs = json.loads(db.get_meta(META_CHANGE_LOGS) or "{}")
+    except ValueError:
+        logs = {}
+    logs[str(model_id)] = {"diff_hash": diff_hash, "text": text, "model": model, "at": at}
+    db.set_meta(META_CHANGE_LOGS, json.dumps(logs))

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, ApiError } from "../api/client";
-import type { BuildSettings, ProjectMode, TerminalKind } from "../api/types";
+import type { BuildSettings, ProjectMode, TargetConfig, TerminalKind } from "../api/types";
 import { BUILD_SETTINGS_EVENT } from "../settings";
 import { FolderPicker } from "./FolderPicker";
 import { TerminalIcon } from "./Icons";
@@ -14,12 +14,13 @@ const TERMINALS: { key: TerminalKind; label: string; tint: string }[] = [
   { key: "wsl", label: "WSL", tint: "#e95420" },
 ];
 
-type BrowseTarget = "build_cwd" | "source_path" | "output_path";
+type BrowseTarget = "build_cwd" | "source_path" | "output_path" | "log_dir";
 
 const BROWSE_TITLES: Record<BrowseTarget, string> = {
   build_cwd: "Choose build folder",
   source_path: "Choose source folder",
   output_path: "Choose build output folder",
+  log_dir: "Choose the folder for Target Tests logs",
 };
 
 // Preferences → Paths. Build-tooling paths are project-scoped (stored in the
@@ -31,6 +32,22 @@ export function PathsSettings() {
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [browse, setBrowse] = useState<BrowseTarget | null>(null);
+  // Per user and computer, unlike the paths above, which are the project's.
+  const [logDir, setLogDir] = useState("");
+  useEffect(() => {
+    api.get<TargetConfig>("/target-tests/config/target").then((c) => setLogDir(c.log_dir)).catch(() => {});
+  }, []);
+  async function saveLogDir(v: string) {
+    if (v === logDir) return;
+    try {
+      const c = await api.put<TargetConfig>("/target-tests/config/target", { log_dir: v });
+      setLogDir(c.log_dir);
+      setNote(c.log_dir ? "Saved. A first file is already there." : "Saved. No logs are written.");
+      window.setTimeout(() => setNote(null), 2500);
+    } catch (e) {
+      setNote(`Save failed: ${e instanceof ApiError ? e.detail : (e as Error).message}`);
+    }
+  }
 
   useEffect(() => {
     (async () => {
@@ -67,7 +84,8 @@ export function PathsSettings() {
   function onBrowsed(path: string, _mode: ProjectMode) {
     const target = browse;
     setBrowse(null);
-    if (target) patch({ [target]: path } as Partial<BuildSettings>);
+    if (target === "log_dir") saveLogDir(path);
+    else if (target) patch({ [target]: path } as Partial<BuildSettings>);
   }
 
   if (loading) {
@@ -169,6 +187,15 @@ export function PathsSettings() {
           the next one.
         </div>
       </div>
+
+      <PathField
+        label="Target Tests log folder (this computer)"
+        hint="Empty: no logs. Otherwise every connection check, run, debug session and AI answer in Target Tests writes a text file here, with everything sent to winIDEA and its replies. Send the files along when something doesn't work. They hold test scripts, variable values, and code the AI read."
+        value={logDir}
+        placeholder="/path/to/logs"
+        onChange={saveLogDir}
+        onBrowse={() => setBrowse("log_dir")}
+      />
 
       {note && <div className="ai-prov-toast">{note}</div>}
 

@@ -90,7 +90,7 @@ def test_tool_executor_provider_mode():
         listed = ex.list_files("*.c")
         assert "src/door.c" in listed and "inc/door.h" not in listed
         hits = ex.search_code("SETUP")
-        assert "src/door.c:1:" in hits
+        assert "src/door.c (1)\n  1: " in hits
         # Missing file → ToolError-style message via exception
         try:
             ex.read_file("nope.c")

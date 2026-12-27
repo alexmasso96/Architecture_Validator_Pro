@@ -247,14 +247,14 @@ class ConfigBody(BaseModel):
     winidea_dir: Optional[str] = None
     probe: Optional[str] = None
     test_timeout_s: Optional[float] = None
+    log_dir: Optional[str] = None
 
 
 @router.put("/config/target")
 def put_target_config(body: ConfigBody, state: AppState = Depends(get_state)) -> dict:
     def go():
-        cfg = ts.set_config(state, body.model_dump(exclude_none=True))
-        ts.AI_SESSION.close()
-        return cfg
+        ts.free_target()
+        return ts.set_config(state, body.model_dump(exclude_none=True))
     return _guard(go)
 
 
@@ -276,8 +276,7 @@ def run_tests(body: RunBody, state: AppState = Depends(get_state),
               jobs: JobManager = Depends(get_jobs)) -> dict:
     def go():
         state.require_open()
-        if ts.LEASE.holder and ts.LEASE.holder != ts.AISession.WHO:
-            raise ProjectError(f"The target is in use ({ts.LEASE.holder}).")
+        ts.free_target()
         job = jobs.start("target_test_run", body.model_dump())
         return {"job_id": job.id}
     return _guard(go)
@@ -295,8 +294,7 @@ def start_debug(body: DebugBody, state: AppState = Depends(get_state),
                 jobs: JobManager = Depends(get_jobs)) -> dict:
     def go():
         state.require_open()
-        if ts.LEASE.holder and ts.LEASE.holder != ts.AISession.WHO:
-            raise ProjectError(f"The target is in use ({ts.LEASE.holder}).")
+        ts.free_target()
         session = uuid.uuid4().hex
         job = jobs.start("target_test_debug", {**body.model_dump(), "session": session})
         return {"job_id": job.id, "session": session}

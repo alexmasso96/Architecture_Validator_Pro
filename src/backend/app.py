@@ -27,6 +27,7 @@ from .jobs import JobManager
 from .security import generate_token
 from .state import AppState
 from .routers import ai as ai_router
+from .routers import ai_queue as ai_queue_router
 from .routers import architecture as architecture_router
 from .routers import baselines as baselines_router
 from .routers import changelog as changelog_router
@@ -136,6 +137,7 @@ def create_app(
     app.include_router(codemap_router.router)
     app.include_router(changelog_router.router)
     app.include_router(ai_router.router)
+    app.include_router(ai_queue_router.router)
     app.include_router(imports_router.router)
     app.include_router(fs_router.router)
     app.include_router(injection_router.router)

@@ -44,9 +44,9 @@ const STEPS: TutorialStep<Highlight>[] = [
     highlight: "mindmap",
     body: (
       <>
-        The <strong>Code Mind Map</strong> is the AI's grounding: a structured index
-        of the release's source. Build it once (needs imported source) and every
-        generation stays anchored to real code.
+        The <strong>Code Mind Map</strong> is the AI's starting point: a structured
+        index of the release's source. Build it once (needs imported source); the AI
+        then looks up the code itself for each test case.
       </>
     ),
   },
@@ -66,9 +66,10 @@ const STEPS: TutorialStep<Highlight>[] = [
     highlight: "generate",
     body: (
       <>
-        Click <strong>Generate Low-Level Tests</strong>. Progress streams in the
-        console below; the output drops into your Test Injection project, ready to
-        review and export.
+        Click <strong>Generate Low-Level Tests</strong>. The console shows the code
+        the AI looks up for each case. The result is saved in the{" "}
+        <strong>Test Case Design</strong> folder next to your project, ready to
+        review.
       </>
     ),
   },

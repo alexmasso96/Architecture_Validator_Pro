@@ -145,99 +145,558 @@ fn section_target_offset(
     u64::try_from(addend).ok()
 }
 
-/// Compiler-verified references from `.text*` relocations (ET_REL only — linked
-/// images carry no text relocations, yielding empty lists).
+/// V850 family machine numbers: V800 (Renesas CC-RH), V850, and the pre-ABI
+/// number old Cygnus/GHS tools wrote. All are RH850-compatible encodings.
+const V850_MACHINES: [u16; 3] = [36, 87, 0x9080];
+
+fn elf_machine(bytes: &[u8]) -> u16 {
+    match bytes.get(18..20) {
+        Some(b) if bytes.get(5) == Some(&2) => u16::from_be_bytes([b[0], b[1]]),
+        Some(b) => u16::from_le_bytes([b[0], b[1]]),
+        None => 0,
+    }
+}
+
+/// Whether a section holds instructions. By its flags, not its name: compilers
+/// put code in sections the project names (`#pragma ghs section text=".os_code"`,
+/// AUTOSAR MemMap), and only looking at `.text*` lost all of their calls.
+fn is_code_section(section: &object::Section<'_, '_>) -> bool {
+    const SHF_EXECINSTR: u64 = 0x4;
+    if section.kind() == object::SectionKind::Text {
+        return true;
+    }
+    if let object::SectionFlags::Elf { sh_flags } = section.flags() {
+        if sh_flags & SHF_EXECINSTR != 0 {
+            return true;
+        }
+    }
+    let name = section.name().unwrap_or("");
+    name == ".text" || name.starts_with(".text.")
+}
+
+/// Length in bytes of the V850E/RH850 instruction whose first two halfwords are
+/// `a` and `b`.
+fn v850_length(a: u16, b: u16) -> usize {
+    let opcode = (a >> 5) & 0x3f;
+    let reg2 = a >> 11;
+    match opcode {
+        0x17 if reg2 == 0 => 6,                  // jarl/jr disp32
+        0x00..=0x2f => 2,
+        0x31 if reg2 == 0 => 6,                  // mov imm32
+        0x37 if reg2 == 0 && b & 1 == 0 => 6,    // jmp disp32[reg1]
+        0x3c | 0x3d if reg2 == 0 && b & 1 == 1 => match b & 0x1f {
+            0x01 | 0x03 => 4,                    // prepare
+            0x0b | 0x13 => 6,                    // prepare, imm16
+            0x1b => 8,                           // prepare, imm32
+            _ => 6,                              // ld/st disp23
+        },
+        _ => 4,
+    }
+}
+
+/// The displacement of a direct call or jump: `jarl`/`jr`, disp22 or disp32.
+fn v850_branch(a: u16, b: u16, c: u16) -> Option<i64> {
+    if a & 0x07c0 == 0x0780 && b & 1 == 0 {
+        let raw = ((a as u32 & 0x3f) << 16) | b as u32;
+        return Some((((raw << 10) as i32) >> 10) as i64);
+    }
+    if a & 0xffe0 == 0x02e0 && b & 1 == 0 {
+        return Some(((c as u32) << 16 | b as u32) as i32 as i64);
+    }
+    None
+}
+
+/// `switch reg1`: a table of halfwords follows, offsets in halfwords from its start.
+fn v850_is_switch(a: u16) -> bool {
+    a & 0xffe0 == 0x0040 && a & 0x1f != 0
+}
+
+/// Whether a function whose address is in register `reg` at `at` is called before
+/// the function making the reference ends at `end`: compilers reach far functions
+/// that way. Follows copies of the address, and stops where the register is
+/// loaded with something else or a call may change it. All offsets in the section.
+fn v850_register_called(half: &dyn Fn(usize) -> u16, at: usize, end: usize, reg: u16) -> bool {
+    let mut live: u32 = 1 << reg;
+    let holds = |live: u32, r: u16| r != 0 && live & (1 << r) != 0;
+    // A call may change r1, r6 to r19 and lp.
+    const CALLER_SAVED: u32 = 1 << 1 | 0x000f_ffc0 | 1 << 31;
+    let mut to_return = false;                       // in EIPC or FEPC, as startup code does
+    let mut at = at;
+    for _ in 0..2000 {
+        if at + 2 > end || (live == 0 && !to_return) {
+            return false;
+        }
+        let (a, b) = (half(at), half(at + 2));
+        let (opcode, reg1, reg2) = ((a >> 5) & 0x3f, a & 0x1f, a >> 11);
+        let length = v850_length(a, b);
+        at += length;
+        // jmp [reg1]
+        if a & 0xffe0 == 0x0060 {
+            return holds(live, reg1);
+        }
+        match opcode {
+            // jarl [reg1], reg3
+            0x3f if reg2 == 0x18 && b & 0x07ff == 0x0160 => {
+                if holds(live, reg1) {
+                    return true;
+                }
+                live &= !CALLER_SAVED;
+            }
+            // dispose, which can end in a jump
+            0x32 | 0x33 if reg2 == 0 => if b & 0x1f != 0 {
+                return holds(live, b & 0x1f);
+            },
+            0x3f if b == 0x0148 || b == 0x014a => return to_return,       // eiret, feret
+            0x3f if b == 0x0020 => {                                      // ldsr reg, EIPC/FEPC
+                if (reg2 == 0 || reg2 == 2) && holds(live, reg1) {
+                    to_return = true;
+                }
+            }
+            // jr leaves; jarl calls. disp22 and disp32
+            0x3c | 0x3d if b & 1 == 0 => {
+                if reg2 == 0 {
+                    return false;
+                }
+                live &= !CALLER_SAVED;
+            }
+            0x17 if reg2 == 0 => {
+                if reg1 == 0 {
+                    return false;
+                }
+                live &= !CALLER_SAVED;
+            }
+            // mov reg1, reg2 and movea imm, reg1, reg2: a copy, or a second half
+            0x00 if reg2 != 0 => if holds(live, reg1) { live |= 1 << reg2 } else { live &= !(1 << reg2) },
+            0x31 if reg2 != 0 => if holds(live, reg1) { live |= 1 << reg2 } else { live &= !(1 << reg2) },
+            0x31 => live &= !(1 << reg1),                                 // mov imm32
+            0x04..=0x07 if reg2 == 0 => live &= !(1 << reg1),             // zxb, sxb, zxh, sxh
+            // Leaving the straight line: br disp9 and disp17, jmp disp32[reg], switch.
+            0x2c..=0x2f if a & 0xf == 5 => return false,
+            0x3f if reg2 == 0 && b & 1 == 1 && a & 0xf == 5 => return false,
+            0x37 if reg2 == 0 && b & 1 == 0 => return false,
+            0x02 if reg2 == 0 && reg1 != 0 => return false,
+            // ld disp23: the register is in the second halfword; ld.dw fills two.
+            0x3c | 0x3d if reg2 == 0 && matches!(b & 0xf, 0x5 | 0x7 | 0x9) => {
+                live &= !(1 << (b >> 11));
+                if opcode == 0x3d && b & 0xf == 0x9 {
+                    live &= !(1 << (b >> 11 | 1));
+                }
+            }
+            // Compares, stores, bit operations and branches write no register.
+            0x0b | 0x0f | 0x13 | 0x1c..=0x1f | 0x24..=0x27 | 0x2c..=0x2f | 0x3a | 0x3b | 0x3e => {}
+            0x28..=0x2b if a & 1 == 1 => {}                               // sst.w
+            0x3f if b & 1 == 1 => live &= !(1 << reg2),                   // ld.hu
+            0x3f => live &= !(1 << reg2 | 1 << (b >> 11)),
+            _ => live &= !(1 << reg2),
+        }
+    }
+    false
+}
+
+/// Whether the relocation at `offset` belongs to an instruction that calls or
+/// jumps, or loads an address that is then called. Anything else only takes the
+/// function's address, such as registering a callback, and is no call. `end`: of
+/// the function.
+fn v850_calls(half: &dyn Fn(usize) -> u16, offset: usize, end: usize) -> bool {
+    let (a, b) = (half(offset), half(offset + 2));
+    if (a & 0x07c0 == 0x0780 && b & 1 == 0)          // jarl/jr disp22
+        || (a & 0xffe0 == 0x07e0 && b & 1 == 1)      // bcond disp17
+        || a & 0x0780 == 0x0580                      // bcond disp9
+        || a & 0xffe0 == 0x02e0 {                    // jarl/jr disp32, named at its start
+        return true;
+    }
+    if offset < 2 {
+        return false;
+    }
+    let before = half(offset - 2);
+    if before & 0xffe0 == 0x02e0 || before == 0x06e0 {
+        return true;                                 // jarl/jr disp32, jmp disp32[r0]
+    }
+    // mov imm32 / movea / movhi into a register that is called further on.
+    let (opcode, reg2) = ((before >> 5) & 0x3f, before >> 11);
+    let reg = match (opcode, reg2) {
+        (0x31, 0) => before & 0x1f,
+        (0x31, _) | (0x32, 1..) => reg2,
+        _ => return false,
+    };
+    v850_register_called(half, offset - 2 + v850_length(before, a), end, reg)
+}
+
+/// The same question for the other processors, by the kind of relocation: the ones
+/// in call and jump instructions. For a processor that isn't listed, everything
+/// that isn't a plain address.
+fn relocation_calls(machine: u16, kind: object::RelocationKind, before: Option<u8>) -> bool {
+    use object::RelocationKind::*;
+    match (machine, kind) {
+        (_, Absolute) => false,
+        (_, PltRelative) => true,
+        (40, Elf(t)) => matches!(t, 1 | 10 | 27..=30 | 51 | 102 | 103),   // ARM
+        (44, Elf(t)) => matches!(t, 3 | 4),                              // TriCore 24REL, 24ABS
+        (183, Elf(t)) => matches!(t, 279 | 280 | 282 | 283),             // AArch64
+        (20, Elf(t)) => matches!(t, 2 | 7..=13 | 18 | 216..=218),        // PowerPC, VLE
+        (243, Elf(t)) => matches!(t, 16..=19 | 44 | 45),                 // RISC-V
+        (3 | 62, Relative) => matches!(before, Some(0xe8 | 0xe9)),       // x86 call, jmp
+        (40 | 44 | 183 | 20 | 243 | 3 | 62, _) => false,
+        _ => true,
+    }
+}
+
+/// References by the function that makes them: (name, section, start) -> targets.
+/// Two `static` functions may share a name, so the name alone isn't enough.
+type References = HashMap<(String, usize, u64), HashSet<String>>;
+
+/// The pairs that hold for every function of a name. Where two functions share
+/// one, `a.c: process -> A_Out` and `b.c: process -> B_Out` would otherwise
+/// become a way from A's callers to B_Out that doesn't exist.
+fn certain_pairs(found: &References, instances: &HashMap<String, usize>) -> Vec<CallEdge> {
+    let mut by_name: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    for ((name, _, _), targets) in found {
+        let counts = by_name.entry(name).or_default();
+        for target in targets {
+            *counts.entry(target).or_insert(0) += 1;
+        }
+    }
+    let mut out: Vec<CallEdge> = by_name.iter().flat_map(|(name, counts)| {
+        let all = instances.get(*name).copied().unwrap_or(1);
+        counts.iter().filter(move |(_, n)| **n >= all).map(|(target, _)| CallEdge {
+            from: name.to_string(), to: target.to_string() })
+    }).collect();
+    out.sort(); // deterministic JSON output
+    out
+}
+
+#[derive(Serialize, Default)]
+struct CodeSection {
+    name: String,
+    size: u64,
+    functions: usize,
+    relocations: usize,
+}
+
+/// What the call extraction saw, so an import that finds no links can say why.
+#[derive(Serialize, Default)]
+struct ReferenceInfo {
+    machine: u16,
+    relocatable: bool,
+    code_sections: Vec<CodeSection>,
+    /// References named by a relocation, and calls read from the instructions.
+    from_relocations: usize,
+    from_instructions: usize,
+    /// Relocations outside any known function, and ones without a usable target.
+    outside_functions: usize,
+    unresolved_targets: usize,
+    /// Names several functions of this file share.
+    ambiguous: Vec<String>,
+    /// Weak functions of this file: another file's can take their place.
+    weak: Vec<String>,
+}
+
+/// Compiler-verified references of an object file or image.
 ///
-/// Every relocation in a text section is a reference from the function whose
+/// Every relocation in a code section is a reference from the function whose
 /// [address, address+size) range covers the relocation offset to the named
 /// target symbol. A defined data symbol is a data reference (a literal-pool load
 /// of a global); so is a section-relative target inside one, which is how a
-/// `static` variable is usually addressed. Undefined targets are call edges even
-/// though their type is unknowable (cross-TU callees are usually STT_NOTYPE):
-/// consumers match edges against known names, so extern data ends up there and
-/// is found by name. This deliberately avoids per-architecture relocation-type
-/// tables so it works unchanged for ARM, TriCore, and RH850 objects, and it can't
-/// tell a read from a write.
-fn extract_references(elf_file: &object::File<'_>) -> (Vec<CallEdge>, Vec<CallEdge>) {
+/// `static` variable is usually addressed. A section-relative target that is
+/// exactly a function's start means that function (a `static` one). A function or
+/// an undefined symbol is a call only when the instruction calls it (`v850_calls`,
+/// `relocation_calls`). Otherwise its address is taken, and it's listed with the
+/// data references: a callback that is registered isn't called there. A read
+/// can't be told from a write.
+///
+/// A call inside one section needs no relocation: the assembler fills it in. For
+/// the V850 family (RH850) those are read from the instructions, in objects and
+/// in linked images alike. Only a branch to exactly a function's start counts.
+fn extract_references(
+    elf_file: &object::File<'_>,
+    machine: u16,
+) -> (Vec<CallEdge>, Vec<CallEdge>, ReferenceInfo) {
     use object::RelocationTarget;
+
+    let v850 = V850_MACHINES.contains(&machine);
+    let relocatable = elf_file.kind() == object::ObjectKind::Relocatable;
+    let mut info = ReferenceInfo { machine, relocatable, ..Default::default() };
 
     // A Thumb function's symbol has bit 0 set, which isn't part of its address.
     let code_mask: u64 = if elf_file.architecture() == object::Architecture::Arm { !1 } else { !0 };
 
+    let code_sections: HashSet<object::SectionIndex> = elf_file.sections()
+        .filter(is_code_section).map(|s| s.index()).collect();
+
     // Function and data ranges per section, sorted by start.
     let mut functions: HashMap<object::SectionIndex, Vec<(u64, u64, String)>> = HashMap::new();
     let mut variables: HashMap<object::SectionIndex, Vec<(u64, u64, String)>> = HashMap::new();
+    let mut labels: HashMap<object::SectionIndex, Vec<(u64, u64, String)>> = HashMap::new();
     for sym in elf_file.symbols() {
+        let idx = match sym.section() {
+            object::SymbolSection::Section(idx) => idx,
+            _ => continue,
+        };
         let (ranges, mask) = match sym.kind() {
             SymbolKind::Text => (&mut functions, code_mask),
             SymbolKind::Data => (&mut variables, !0),
+            // Assembly routines often have no type: a global label in code.
+            SymbolKind::Unknown | SymbolKind::Label
+                if sym.is_global() && code_sections.contains(&idx) => (&mut labels, code_mask),
             _ => continue,
         };
-        if let object::SymbolSection::Section(idx) = sym.section() {
-            if let Ok(name) = sym.name() {
-                if !name.is_empty() {
-                    ranges.entry(idx).or_default().push(
-                        (sym.address() & mask, sym.size(), name.to_string()));
-                }
+        if let Ok(name) = sym.name() {
+            if !name.is_empty() {
+                ranges.entry(idx).or_default().push(
+                    (sym.address() & mask, sym.size(), name.to_string()));
             }
         }
     }
     for v in functions.values_mut().chain(variables.values_mut()) {
         v.sort_by(|a, b| a.0.cmp(&b.0));
     }
+    // A label inside a sized function is a place in it, not another routine.
+    for (idx, found) in labels {
+        let known = functions.entry(idx).or_default();
+        let new: Vec<_> = found.into_iter()
+            .filter(|(at, _, _)| !known.iter().any(
+                |(start, size, _)| at == start || (at > start && at < &(start + size))))
+            .collect();
+        known.extend(new);
+        known.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    for v in functions.values_mut() {
+        v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        v.dedup();
+    }
 
     let is_little_endian = elf_file.is_little_endian();
-    let mut edges: HashSet<CallEdge> = HashSet::new();
-    let mut data_refs: HashSet<CallEdge> = HashSet::new();
+    let mut edges: References = HashMap::new();
+    let mut data_refs: References = HashMap::new();
+
+    // How many functions have a name. An alias is another name, not another function.
+    let mut instances: HashMap<String, usize> = HashMap::new();
+    for (_, _, name) in functions.values().flatten() {
+        *instances.entry(name.clone()).or_insert(0) += 1;
+    }
+
+    // Functions by address. In an image, addresses are absolute and calls cross
+    // sections. Sections can share addresses (overlays, a RAM area per core).
+    let mut starts: HashMap<u64, Vec<(object::SectionIndex, &str)>> = HashMap::new();
+    if v850 {
+        for section in elf_file.sections() {
+            for (at, _, name) in functions.get(&section.index()).into_iter().flatten() {
+                starts.entry(*at).or_default().push((section.index(), name));
+            }
+        }
+    }
+    let functions_at = |address: u64, from: object::SectionIndex| -> Vec<&str> {
+        let found = match starts.get(&address) {
+            Some(f) => f,
+            None => return Vec::new(),
+        };
+        let own: Vec<&str> = found.iter().filter(|(s, _)| *s == from).map(|(_, n)| *n).collect();
+        if !own.is_empty() || relocatable {
+            return own;
+        }
+        if found.iter().any(|(s, _)| *s != found[0].0) {
+            return Vec::new();                       // no way to tell which one is there
+        }
+        found.iter().map(|(_, n)| *n).collect()
+    };
+
     for section in elf_file.sections() {
-        let sec_name = section.name().unwrap_or("");
-        if sec_name != ".text" && !sec_name.starts_with(".text.") {
+        if !code_sections.contains(&section.index()) {
             continue;
         }
-        let funcs = match functions.get(&section.index()) {
-            Some(f) if !f.is_empty() => f,
-            _ => continue,
-        };
+        let none = Vec::new();
+        let funcs = functions.get(&section.index()).unwrap_or(&none);
         let code = section.data().unwrap_or(&[]);
+        let half = |at: usize| -> u16 {
+            match code.get(at..at + 2) {
+                Some(b) if is_little_endian => u16::from_le_bytes([b[0], b[1]]),
+                Some(b) => u16::from_be_bytes([b[0], b[1]]),
+                None => 0,
+            }
+        };
+        // The functions covering an offset: more than one when they are aliases.
+        let covering = |offset: u64| -> Vec<(String, usize, u64)> {
+            let i = funcs.partition_point(|(a, _, _)| *a <= offset);
+            let start = match i.checked_sub(1) {
+                Some(last) => funcs[last].0,
+                None => return Vec::new(),
+            };
+            funcs[..i].iter().rev().take_while(|f| f.0 == start)
+                .filter(|(at, size, _)| *size == 0 || offset < at + size)
+                .map(|(at, _, name)| (name.clone(), section.index().0, *at)).collect()
+        };
+        let base = section.address();
+        // Constants between routines: a routine without a size ends there, too.
+        let constants: Vec<u64> = variables.get(&section.index()).into_iter().flatten()
+            .map(|v| v.0).collect();
+        let end_of = |start: u64, size: u64| -> u64 {
+            let section_end = base + code.len() as u64;
+            if size > 0 {
+                return (start + size).min(section_end);
+            }
+            funcs[funcs.partition_point(|f| f.0 <= start)..].iter().map(|f| f.0).take(1)
+                .chain(constants.iter().copied().filter(|a| *a > start))
+                .min().unwrap_or(section_end).min(section_end)
+        };
+        let mut relocated: HashSet<u64> = HashSet::new();
+        let mut count = 0;
         for (offset, reloc) in section.relocations() {
+            count += 1;
+            // A linked image can keep its relocations. Its instructions are final,
+            // so on V850 they say more.
+            if v850 && !relocatable {
+                continue;
+            }
+            relocated.insert(offset);
             let target = match reloc.target() {
                 RelocationTarget::Symbol(idx) => match elf_file.symbol_by_index(idx) {
                     Ok(s) => s,
-                    Err(_) => continue,
+                    Err(_) => { info.unresolved_targets += 1; continue }
                 },
-                _ => continue, // section-relative targets: not name-resolvable here
+                _ => { info.unresolved_targets += 1; continue }
             };
-            let caller = match symbol_covering(funcs, offset) {
-                Some(name) => name.to_string(),
-                None => continue,
-            };
-            if target.kind() == SymbolKind::Section {
-                let variable = target.section_index()
-                    .and_then(|idx| variables.get(&idx))
-                    .zip(section_target_offset(code, offset, &reloc, is_little_endian))
-                    .and_then(|(symbols, at)| symbol_covering(symbols, at));
-                if let Some(name) = variable {
-                    data_refs.insert(CallEdge { from: caller, to: name.to_string() });
-                }
+            let callers = covering(offset);
+            if callers.is_empty() {
+                info.outside_functions += 1;
                 continue;
             }
-            let name = match target.name() {
-                Ok(n) if !n.is_empty() => n.to_string(),
-                _ => continue,
-            };
-            if target.kind() == SymbolKind::Data {
-                data_refs.insert(CallEdge { from: caller, to: name });
+            let is_call = if v850 {
+                let start = callers[0].2;
+                let first = funcs.partition_point(|f| f.0 < start);
+                let size = funcs[first..].iter().take_while(|f| f.0 == start)
+                    .map(|f| f.1).max().unwrap_or(0);
+                v850_calls(&half, offset as usize, end_of(start, size) as usize)
             } else {
-                edges.insert(CallEdge { from: caller, to: name });
+                let place = offset.wrapping_sub(if relocatable { 0 } else { base }) as usize;
+                let before = place.checked_sub(1).and_then(|at| code.get(at)).copied();
+                relocation_calls(machine, reloc.kind(), before)
+            };
+            let mut names: Vec<String> = Vec::new();
+            let mut is_data = false;
+            if target.kind() == SymbolKind::Section {
+                let idx = target.section_index();
+                let at = section_target_offset(code, offset, &reloc, is_little_endian)
+                    // V850 PC-relative addends are the plain distance into the section.
+                    .or_else(|| if v850 && !reloc.has_implicit_addend() {
+                        u64::try_from(reloc.addend()).ok()
+                    } else {
+                        None
+                    });
+                let variable = idx.and_then(|idx| variables.get(&idx)).zip(at)
+                    .and_then(|(symbols, at)| symbol_covering(symbols, at));
+                if let Some(name) = variable {
+                    names.push(name.to_string());
+                    is_data = true;
+                } else if let Some((symbols, at)) = idx.and_then(|idx| functions.get(&idx)).zip(at) {
+                    names.extend(symbols.iter().filter(|(start, _, _)| *start == at & code_mask)
+                        .map(|(_, _, name)| name.clone()));
+                }
+            } else if let Ok(n) = target.name() {
+                if !n.is_empty() {
+                    names.push(n.to_string());
+                    is_data = target.kind() == SymbolKind::Data;
+                }
+            }
+            if names.is_empty() {
+                info.unresolved_targets += 1;
+                continue;
+            }
+            info.from_relocations += 1;
+            let found = if is_data || !is_call { &mut data_refs } else { &mut edges };
+            for caller in callers {
+                found.entry(caller).or_default().extend(names.iter().cloned());
+            }
+        }
+        info.code_sections.push(CodeSection {
+            name: section.name().unwrap_or("").to_string(),
+            size: section.size(), functions: funcs.len(), relocations: count,
+        });
+
+        if !v850 {
+            continue;
+        }
+        for (start, size, caller) in funcs {
+            let end = end_of(*start, *size);
+            let mut at = *start;
+            let mut upper: [Option<u32>; 32] = [None; 32];   // registers movhi has loaded
+            let mut most: Option<(u64, u64)> = None;         // (place, limit) of a cmp imm5
+            while at >= base && at + 2 <= end {
+                let i = (at - base) as usize;
+                let (a, b, c) = (half(i), half(i + 2), half(i + 4));
+                let (opcode, reg1, reg2) = ((a >> 5) & 0x3f, a & 0x1f, a >> 11);
+                if v850_is_switch(a) {
+                    // Its table ends where the first of its cases begins, or after as
+                    // many entries as the check just before it lets through.
+                    let table = at + 2;
+                    let mut stop = match most {
+                        Some((place, limit)) if at - place <= 12 => end.min(table + 2 * (limit + 1)),
+                        _ => end,
+                    };
+                    let mut entry = table;
+                    while entry + 2 <= stop {
+                        let to = half((entry - base) as usize) as i16 as i64;
+                        let case = table as i64 + 2 * to;
+                        if case < *start as i64 || case >= end as i64 {
+                            stop = entry;                    // not in this function: no entry
+                            break;
+                        }
+                        if to > 0 {
+                            stop = stop.min(case as u64);
+                        }
+                        entry += 2;
+                    }
+                    at = stop.max(table);
+                    continue;
+                }
+                if opcode == 0x13 && reg1 < 16 {
+                    most = Some((at, reg1 as u64));
+                }
+                let length = v850_length(a, b) as u64;
+                if at + length <= end && !(0..length).any(|k| relocated.contains(&(at + k))) {
+                    // An address in a register, when it's called from there.
+                    let far = |value: u32, reg: u16| -> Option<u64> {
+                        let to = value as u64;
+                        (starts.contains_key(&to) && v850_register_called(
+                            &half, i + length as usize, (end - base) as usize, reg)).then_some(to)
+                    };
+                    let word = (c as u32) << 16 | b as u32;
+                    let loaded = match (opcode, reg2) {
+                        _ if relocatable => None,            // addresses aren't known yet
+                        (0x31, 0) => far(word, reg1),
+                        (0x31, _) => upper[reg1 as usize].and_then(
+                            |hi| far(hi.wrapping_add(b as i16 as i32 as u32), reg2)),
+                        _ if a == 0x06e0 && b & 1 == 0 => Some(word as u64),   // jmp disp32[r0]
+                        _ => None,
+                    };
+                    if opcode == 0x32 && reg2 != 0 {
+                        upper[reg2 as usize] = (reg1 == 0).then_some((b as u32) << 16);
+                    } else if opcode == 0x31 {
+                        upper[if reg2 == 0 { reg1 } else { reg2 } as usize] = None;
+                    }
+                    if let Some(target) = v850_branch(a, b, c)
+                        .map(|distance| at.wrapping_add(distance as u64) & 0xffff_ffff).or(loaded) {
+                        if target != *start {
+                            let callees = functions_at(target, section.index());
+                            if !callees.is_empty() {
+                                info.from_instructions += 1;
+                                edges.entry((caller.clone(), section.index().0, *start))
+                                    .or_default().extend(callees.iter().map(|c| c.to_string()));
+                            }
+                        }
+                    }
+                }
+                at += length;
             }
         }
     }
 
-    let mut out: Vec<CallEdge> = edges.into_iter().collect();
-    let mut out_refs: Vec<CallEdge> = data_refs.into_iter().collect();
-    out.sort(); // deterministic JSON output
-    out_refs.sort();
-    (out, out_refs)
+    // One global function and a static one of the same name are two as well.
+    info.ambiguous = instances.iter().filter(|(_, n)| **n > 1).map(|(k, _)| k.clone()).collect();
+    info.ambiguous.sort();
+    info.weak = elf_file.symbols().filter(|s| s.is_weak() && s.kind() == SymbolKind::Text)
+        .filter_map(|s| s.name().ok().map(str::to_string)).collect();
+    (certain_pairs(&edges, &instances), certain_pairs(&data_refs, &instances), info)
 }
 
 #[derive(Serialize)]
@@ -491,8 +950,9 @@ fn parse_elf_impl(elf_path: &str) -> PyResult<String> {
     let digest = md5::compute(&mmap);
     let elf_hash = format!("{:x}", digest);
 
-    // Compiler-verified references from .text relocations (ET_REL only).
-    let (call_edges, data_refs) = extract_references(&elf_file);
+    // Compiler-verified references, from relocations and RH850 instructions.
+    let (call_edges, data_refs, reference_info) =
+        extract_references(&elf_file, elf_machine(&mmap));
 
     // 1. Extract symbols
     let mut symbols = Vec::new();
@@ -600,6 +1060,7 @@ fn parse_elf_impl(elf_path: &str) -> PyResult<String> {
                 "producer": "",
                 "call_edges": call_edges,
                 "data_refs": data_refs,
+                "reference_info": reference_info,
                 "inlined_functions": Vec::<InlinedCall>::new(),
                 "cu_files": Vec::<String>::new(),
             });
@@ -987,6 +1448,7 @@ fn parse_elf_impl(elf_path: &str) -> PyResult<String> {
         "producer": producer,
         "call_edges": call_edges,
         "data_refs": data_refs,
+        "reference_info": reference_info,
         "inlined_functions": inlined_functions,
         "cu_files": cu_files,
     });

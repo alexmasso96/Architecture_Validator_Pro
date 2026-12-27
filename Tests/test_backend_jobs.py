@@ -239,18 +239,27 @@ Given the engine is off when updated then nothing happens.
 """
 
 
-def test_generate_tests_writes_output(monkeypatch):
-    def fake_generate(provider_id, model, messages, system_prompt=None,
-                      stream_cb=None, stop_check=None):
-        return "## Low-Level Steps\n1. do a thing\n"
-    monkeypatch.setattr(providers, "generate", fake_generate)
+def test_generate_tests_works_on_the_code(monkeypatch):
+    """The job gives the model the tools, on the model the design file names."""
+    seen = []
+
+    def fake_agent(provider_id, model, messages, tools, tool_executor=None, system_prompt=None,
+                   on_tool_call=None, on_usage=None, context_window=None, **kw):
+        on_tool_call("get_function", {"names": ["Arch_Init"]})
+        code = tool_executor("get_function", {"names": ["Arch_Init"]})
+        seen.append(({t.name for t in tools}, code, context_window, messages[0]["content"]))
+        on_usage({"input_tokens": 100, "output_tokens": 10, "cached_tokens": 40})
+        return "1. Set breakpoint in `Arch_Init`\n"
+    monkeypatch.setattr(providers, "generate_with_tools", fake_agent)
 
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "p.arch")
         db = make_project_db(path, layout=[("Input Port", "Port Search", True)],
                              models=[{"name": "Arch_A", "status": "In Work", "rows": []}],
                              releases=[{"name": "R1"}])
-        db.set_active_release(db.get_all_releases()[0]["id"])
+        rid = db.get_all_releases()[0]["id"]
+        db.set_active_release(rid)
+        db.save_release_source_files(rid, [("a.c", "void Arch_Init(void)\n{\n    g_ready = 1;\n}\n")])
         db.commit(); db.close()
 
         hlt_path = os.path.join(d, "Arch_A_HLT.md")
@@ -264,8 +273,17 @@ def test_generate_tests_writes_output(monkeypatch):
                 "provider_id": "anthropic", "model": "claude-3-5-haiku-latest",
                 "hlt_path": hlt_path})
             assert body["status"] == "done", body
-            assert body["result"]["cases"] == 2
-            assert os.path.exists(body["result"]["output_path"])
+            assert body["result"]["cases"] == 2 and body["result"]["failed"] == []
+            assert body["result"]["usage"] == {"input_tokens": 200, "output_tokens": 20,
+                                               "cached_tokens": 80}
+            with open(body["result"]["output_path"]) as f:
+                assert f.read().count("Set breakpoint in `Arch_Init`") == 2
+    tools, code, window, message = seen[0]
+    assert {"find_symbols", "get_function", "find_references", "read_file"} <= tools
+    assert "get_mind_map" in tools and "get_requirements" not in tools
+    # Each case is a new conversation: the second one gets the code again too.
+    assert all("g_ready = 1;" in s[1] for s in seen) and len(seen) == 2
+    assert window == 200_000 and "TC_001" in message
 
 
 def test_generate_tests_requires_args():

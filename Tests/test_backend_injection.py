@@ -7,8 +7,10 @@ project CRUD, helper-file import, injection hooks, fuzzy resolve/shift, export
 seeded with production source so the injection paths have something to anchor to.
 """
 import os
+import re
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -16,6 +18,7 @@ sys.path.insert(0, os.path.abspath("src"))
 
 from fastapi.testclient import TestClient
 
+from Application_Logic import Logic_Hook_Import as hook_import
 from backend.app import create_app
 from Application_Logic.Logic_Database import ProjectDatabase
 from Tests.test_helpers import make_project_db
@@ -652,3 +655,233 @@ def test_a_changed_makefile_is_exported_with_the_hooked_files(client, tmp_path):
                     json={"mode": "modified", "out_dir": str(out), "continue_anyway": True})
     assert r.status_code == 200, r.text
     assert (out / "Makefile").read_text() == "CFLAGS = -O0\n"
+
+
+# -- hooks from sources that already have the test code in them ----------
+def _write(folder, files):
+    for rel, text in files.items():
+        path = os.path.join(folder, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(text.encode("utf-8") if isinstance(text, str) else text)
+    return str(folder)
+
+
+def _compare(client, pid, **body):
+    r = client.post(f"/api/injection/projects/{pid}/integrated/compare", json=body, headers=AUTH)
+    assert r.status_code == 200, r.text
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        job = client.get(f"/api/jobs/{r.json()['job_id']}", headers=AUTH).json()
+        if job["status"] in ("done", "failed"):
+            return job
+        time.sleep(0.02)
+    raise AssertionError("the comparison didn't finish")
+
+
+def _apply_plan(client, pid, plan, **choices):
+    r = client.post(f"/api/injection/projects/{pid}/integrated/{plan['plan_id']}/apply",
+                    json={"choices": choices}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+INTEGRATED = MAIN_C.replace("    foo();", "    TEST_BEFORE();\n    foo();").replace(
+    "    int y = 2;", "    int y = TEST_Y;").replace("\n", "\r\n")
+
+
+def test_integrated_sources_become_hooks_and_files(client, tmp_path):
+    pid = _new_project(client)
+    client.post(f"/api/injection/projects/{pid}/injections", headers=AUTH, json={
+        "src_file_path": "src/main.c", "function_name": "main", "injected_code": "mine();", "at_index": 6})
+    folder = _write(tmp_path / "work", {
+        "Copy/src/main.c": INTEGRATED, "Copy/src/test/runner.c": "int runner;\n",
+        "Copy/out/left.c": "int left;\n", "Copy/src/main.o": b"\x7fELF"})
+    job = _compare(client, pid, folder=folder)
+    assert job["status"] == "done", job
+    plan = job["result"]
+    files = {f["rel_path"]: f for f in plan["files"]}
+    assert {p: f["mode"] for p, f in files.items()} == {
+        "src/main.c": "hooks", "src/test/runner.c": "new", "out/left.c": "skip"}
+    assert (files["src/main.c"]["hooks"], files["src/main.c"]["removed"]) == (2, 1)
+    shown = client.get(f"/api/injection/projects/{pid}/integrated/{plan['plan_id']}/file",
+                       params={"rel_path": "src/main.c"}, headers=AUTH).json()
+    assert shown["original"] == MAIN_C and "TEST_BEFORE" in shown["integrated"]
+
+    assert _apply_plan(client, pid, plan) == {"hooks": 2, "files": 1, "paths": ["src/test/runner.c"]}
+    hooks = client.get(f"/api/injection/projects/{pid}/injections", headers=AUTH).json()["injections"]
+    assert len(hooks) == 3 and all(h["confidence"] == 4 for h in hooks)
+    out = str(tmp_path / "out")
+    r = client.post(f"/api/injection/projects/{pid}/export", headers=AUTH,
+                    json={"out_dir": out, "continue_anyway": True})
+    assert r.status_code == 200 and r.json()["conflicts"] == [], r.text
+    with open(os.path.join(out, "src", "main.c")) as f:
+        built = f.read()
+    assert "    TEST_BEFORE();\n    foo();" in built and "mine();" in built
+    assert re.search(r"#if 0 /\* original, replaced for the test build, \w{8} \*/\n    int y = 2;\n#endif\n    int y = TEST_Y;", built)
+    # The plan is used up.
+    assert client.post(f"/api/injection/projects/{pid}/integrated/{plan['plan_id']}/apply",
+                       json={}, headers=AUTH).status_code == 409
+
+
+def test_importing_again_replaces_only_the_last_import(client, tmp_path):
+    pid = _new_project(client)
+    client.post(f"/api/injection/projects/{pid}/injections", headers=AUTH, json={
+        "src_file_path": "src/main.c", "injected_code": "mine();", "at_index": 6})
+    folder = _write(tmp_path, {"src/main.c": INTEGRATED, "src/runner.c": "int runner;\n"})
+    _apply_plan(client, pid, _compare(client, pid, folder=folder)["result"])
+    last = client.get(f"/api/injection/projects/{pid}/integrated", headers=AUTH).json()
+    assert last == {"folder": folder, "original_folder": "", "hooks": 2, "files": 1}
+
+    client.put(f"/api/injection/projects/{pid}/files/content", headers=AUTH,
+               json={"rel_path": "src/runner.c", "content": "int edited;\n"})
+    os.remove(os.path.join(folder, "src", "runner.c"))
+    _write(tmp_path, {"src/main.c": MAIN_C.replace("    foo();", "    OTHER();\n    foo();")})
+    plan = _compare(client, pid, folder=folder)["result"]
+    assert plan["info"]["last"] == {"hooks": 2, "files": 1, "edited": ["src/runner.c"],
+                                    "file_names": ["src/runner.c"]}
+    _apply_plan(client, pid, plan)
+    hooks = client.get(f"/api/injection/projects/{pid}/injections", headers=AUTH).json()["injections"]
+    assert sorted(h["injected_code"].strip() for h in hooks) == ["OTHER();", "mine();"]
+    assert client.get(f"/api/injection/projects/{pid}/files", headers=AUTH).json()["files"] == []
+
+
+def test_test_code_written_into_another_version(client, tmp_path):
+    """The hooks come from comparing with that version, and are then looked for
+    in the active release."""
+    old = "/* old */\nint gone(void)\n{\n    return 1;\n}\n" + MAIN_C
+    new = old.replace("    foo();", "    TEST();\n    foo();").replace("    return 1;", "    TEST2();\n    return 1;")
+    a = _write(tmp_path / "a", {"P/src/main.c": old})
+    b = _write(tmp_path / "b", {"P/src/main.c": new})
+    pid = _new_project(client)
+    plan = _compare(client, pid, folder=b, original_folder=a)["result"]
+    (f,) = plan["files"]
+    assert f["rel_path"] == "src/main.c" and f["hooks"] == 2
+    assert "1 of 2 hooks may be in the wrong place" in f["warning"]
+    _apply_plan(client, pid, plan, **{"src/main.c": "file"})
+    (c,) = client.get(f"/api/injection/projects/{pid}/files", headers=AUTH).json()["files"]
+    assert c["rel_path"] == "src/main.c" and c["base_hash"]
+
+
+def test_comparing_the_wrong_folders(client, tmp_path):
+    pid = _new_project(client)
+    url = f"/api/injection/projects/{pid}/integrated/compare"
+    for body in ({"folder": ""}, {"folder": str(tmp_path / "nope")},
+                 {"folder": str(tmp_path), "original_folder": str(tmp_path)}):
+        assert client.post(url, json=body, headers=AUTH).status_code == 409
+    assert "no files" in _compare(client, pid, folder=str(tmp_path))["error"]
+    same = _compare(client, pid, folder=_write(tmp_path, {"src/main.c": MAIN_C}))["result"]
+    assert same["files"] == [] and same["info"]["same"] == 1
+
+
+def test_one_half_of_a_replacement_cant_be_moved(client, tmp_path):
+    pid = _new_project(client)
+    folder = _write(tmp_path, {"src/main.c": MAIN_C.replace("int y = 2;", "int y = 3;")})
+    _apply_plan(client, pid, _compare(client, pid, folder=folder)["result"])
+    hooks = client.get(f"/api/injection/projects/{pid}/injections", headers=AUTH).json()["injections"]
+    assert len(hooks) == 2
+    for h in hooks:
+        r = client.post(f"/api/injection/injections/{h['id']}/shift", json={"direction": "up"}, headers=AUTH)
+        assert r.status_code == 409 and "replacement" in r.json()["detail"]
+        r = client.post(f"/api/injection/projects/{pid}/injections", headers=AUTH, json={
+            "injection_id": h["id"], "src_file_path": "src/main.c", "injected_code": h["injected_code"],
+            "at_index": 1})
+        assert r.status_code == 409
+
+
+def test_an_exported_copy_doesnt_bring_the_users_hooks_twice(client, tmp_path):
+    pid = _new_project(client)
+    client.post(f"/api/injection/projects/{pid}/injections", headers=AUTH, json={
+        "src_file_path": "src/main.c", "injected_code": "    counter++;", "at_index": 4})
+    first = _write(tmp_path / "first", {"src/main.c": MAIN_C.replace("return 0;", "return 1;")})
+    _apply_plan(client, pid, _compare(client, pid, folder=first)["result"])
+    out = str(tmp_path / "out")
+    assert client.post(f"/api/injection/projects/{pid}/export", headers=AUTH,
+                       json={"out_dir": out, "continue_anyway": True}).status_code == 200
+    path = os.path.join(out, "src", "main.c")
+    with open(path) as f:
+        exported = f.read()
+    with open(path, "w") as f:
+        f.write(exported.replace("    counter++;\n", "    counter++;\n    log();\n"))
+    plan = _compare(client, pid, folder=out)["result"]
+    (f,) = plan["files"]
+    assert "1 hook(s) of this test project are already" in f["warning"] and f["mode"] == "hooks"
+    _apply_plan(client, pid, plan)
+    out2 = str(tmp_path / "out2")
+    client.post(f"/api/injection/projects/{pid}/export", headers=AUTH,
+                json={"out_dir": out2, "continue_anyway": True})
+    with open(os.path.join(out2, "src", "main.c")) as f:
+        built = f.read()
+    assert built.count("counter++;") == 1 and built.count("log();") == 1
+    assert built.count("return 0;") == 1 and built.count("return 1;") == 1
+
+
+def test_another_version_never_puts_old_files_back_unasked(client, tmp_path):
+    """V1 has the test code; the active release is newer, and spelled differently."""
+    v1 = "/* v1 */\n#define F(x) \\\n    g(x)\n" + MAIN_C
+    a = _write(tmp_path / "a", {"SRC/Main.c": v1})
+    b = _write(tmp_path / "b", {"SRC/Main.c": v1.replace("g(x)", "h(x)")})
+    pid = _new_project(client)
+    (f,) = _compare(client, pid, folder=b, original_folder=a)["result"]["files"]
+    assert (f["rel_path"], f["status"], f["mode"]) == ("src/main.c", "file", "skip")
+    assert "older version back" in f["warning"]
+    b = _write(tmp_path / "b", {"SRC/Main.c": v1.replace("    foo();", "    T();\n    foo();")})
+    (f,) = _compare(client, pid, folder=b, original_folder=a)["result"]["files"]
+    assert (f["rel_path"], f["mode"], f["warning"]) == ("src/main.c", "hooks", "")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need rights on Windows")
+def test_a_link_out_of_the_folder_doesnt_stop_the_comparison(client, tmp_path):
+    ext = _write(tmp_path / "ext", {"x.mk": "A=1\n"})
+    a = _write(tmp_path / "a", {"src/main.c": MAIN_C})
+    os.symlink(os.path.join(ext, "x.mk"), os.path.join(a, "x.mk"))
+    b = _write(tmp_path / "b", {"src/main.c": INTEGRATED, "x.mk": "A=2\n"})
+    pid = _new_project(client)
+    files = {f["rel_path"] for f in _compare(client, pid, folder=b, original_folder=a)["result"]["files"]}
+    assert files == {"src/main.c", "x.mk"}
+
+
+@pytest.mark.parametrize("mine,at,edit,want", [
+    # Directly above the line that is changed in the IDE.
+    ("    counter++;", 4, ("    foo();", "    foo2();"), {"counter++;": 1, "foo2();": 1}),
+    # The same as the line next to it.
+    ("    foo();", 4, None, {"foo();": 2}),
+    ("    foo();", 5, None, {"foo();": 2})])
+def test_the_users_hook_comes_once(client, tmp_path, mine, at, edit, want):
+    pid = _new_project(client)
+    client.post(f"/api/injection/projects/{pid}/injections", headers=AUTH, json={
+        "src_file_path": "src/main.c", "injected_code": mine, "at_index": at})
+
+    def export(name):
+        out = str(tmp_path / name)
+        r = client.post(f"/api/injection/projects/{pid}/export", headers=AUTH,
+                        json={"out_dir": out, "continue_anyway": True})
+        assert r.status_code == 200, r.text
+        return os.path.join(out, "src", "main.c")
+    path = export("one")
+    with open(path) as f:
+        text = f.read()
+    if edit:
+        with open(path, "w") as f:
+            f.write("".join(l.replace(*edit) for l in text.splitlines(True)))
+    for name in ("two", "three"):                       # importing an export again changes nothing
+        plan = _compare(client, pid, folder=os.path.dirname(os.path.dirname(path)))["result"]
+        if plan["files"]:
+            _apply_plan(client, pid, plan)
+        path = export(name)
+        with open(path) as f:
+            live = hook_import.without_exported_pairs(f.read())
+        assert {k: live.count(k) for k in want} == want, live
+
+
+def test_a_line_that_only_looks_like_the_users_hook_stays(client, tmp_path):
+    """The user's hook is before the call; the integrated code has the same line after it."""
+    pid = _new_project(client)
+    client.post(f"/api/injection/projects/{pid}/injections", headers=AUTH, json={
+        "src_file_path": "src/main.c", "injected_code": "    counter++;", "at_index": 4})
+    folder = _write(tmp_path, {"src/main.c": MAIN_C.replace("    foo();\n", "    foo2();\n    counter++;\n")})
+    plan = _compare(client, pid, folder=folder)["result"]
+    assert "may come twice" in plan["files"][0]["warning"]
+    _apply_plan(client, pid, plan)
+    hooks = client.get(f"/api/injection/projects/{pid}/injections", headers=AUTH).json()["injections"]
+    assert any(h["injected_code"].endswith("foo2();\n    counter++;") for h in hooks)

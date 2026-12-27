@@ -813,6 +813,11 @@ export function CodeMap({
     failed: number;
   } | null>(null);
   const [objPickerOpen, setObjPickerOpen] = useState(false);
+  // What the last import found, in words: opened from the Objects badge.
+  const [objReport, setObjReport] = useState<string>("");
+  const [objReportOpen, setObjReportOpen] = useState(false);
+  const objJobRef = useRef<string | null>(null);
+  const [graphRev, setGraphRev] = useState(0); // the links changed under the same function
 
   const [graphOpts, setGraphOpts] = useState<GraphOptions>(loadGraphOptions);
   const [optsOpen, setOptsOpen] = useState(false);
@@ -905,11 +910,12 @@ export function CodeMap({
       setActiveRelId(rel?.id ?? null);
       if (rel?.id != null) {
         const oi = await api
-          .get<{ summary: { objects: number; edges: number; inlined: number; failed: number } }>(
+          .get<{ summary: { objects: number; edges: number; inlined: number; failed: number }; report?: string }>(
             `/releases/${rel.id}/objects`,
           )
           .catch(() => null);
         setObjSummary(oi && oi.summary.objects > 0 ? oi.summary : null);
+        setObjReport(oi?.report ?? "");
       } else {
         setObjSummary(null);
       }
@@ -950,7 +956,7 @@ export function CodeMap({
     return () => {
       alive = false;
     };
-  }, [focused, listState, callers, callees, params, back, fwd, toast]);
+  }, [focused, listState, callers, callees, params, back, fwd, graphRev, toast]);
 
   // Fetch details + source whenever the focused function changes.
   useEffect(() => {
@@ -1010,6 +1016,24 @@ export function CodeMap({
           refreshSourceStatus();
           return;
         }
+        if (e.event === "job" && e.data?.kind === "import_objects" && e.data.job_id === objJobRef.current) {
+          const r = e.data.result as
+            | { objects: number; matched: number; has_code_map: boolean; advice: string[] }
+            | undefined;
+          if (e.data.status === "failed") toast(`Object import: ${e.data.error}`);
+          if (e.data.status !== "done" || !r) return;
+          objJobRef.current = null;
+          refreshSourceStatus();
+          if (r.has_code_map) loadList();
+          setGraphRev((n) => n + 1);
+          if (r.advice.length) setObjReportOpen(true);
+          toast(
+            r.advice.length
+              ? "Objects imported, but something looks wrong. See the report."
+              : `${r.objects} object files imported: ${r.matched} calls confirmed.`,
+          );
+          return;
+        }
         if (e.event !== "job" || e.data?.kind !== "build_code_map") return;
         const st = e.data.status;
         if (st === "done") {
@@ -1020,7 +1044,7 @@ export function CodeMap({
           setBuilding(false);
         }
       },
-      [loadList, refreshSourceStatus],
+      [loadList, refreshSourceStatus, toast],
     ),
   );
 
@@ -1054,11 +1078,9 @@ export function CodeMap({
       return;
     }
     try {
-      await api.post(`/releases/${activeRelId}/objects`, { obj_dir: dir });
-      toast(
-        "Importing object files… rebuild the Code Map afterwards to see " +
-          "verified call edges.",
-      );
+      const job = await api.post<{ job_id: string }>(`/releases/${activeRelId}/objects`, { obj_dir: dir });
+      objJobRef.current = job.job_id;
+      toast("Importing object files…");
     } catch (e) {
       toast(`Object import failed to start: ${(e as Error).message}`);
     }
@@ -1254,12 +1276,12 @@ export function CodeMap({
                   `compiler-verified edges, ${objSummary.inlined} inlined ` +
                   `function(s)` +
                   (objSummary.failed ? `, ${objSummary.failed} failed` : "") +
-                  " — click to re-import from a build-output folder"
+                  " — click for the import report, or to import again"
                 : "No .o files imported for the active release — click to " +
                   "import a build-output folder (verifies call edges and " +
                   "recovers optimized-away functions)"
             }
-            onClick={() => setObjPickerOpen(true)}
+            onClick={() => (objReport ? setObjReportOpen(true) : setObjPickerOpen(true))}
           >
             <span className="cm-stat-dot" /> Objects
           </span>
@@ -1408,6 +1430,36 @@ export function CodeMap({
           <DetailsCard detail={detail} source={source} onFocus={setFocused} />
         </div>
       </div>
+      {objReportOpen && (
+        <div className="modal-overlay" onMouseDown={() => setObjReportOpen(false)}>
+          <div className="modal cm-obj-report" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">Object import</div>
+            <pre>{objReport}</pre>
+            <div className="cm-obj-report-actions">
+              <button
+                className="scope-btn"
+                onClick={() => navigator.clipboard?.writeText(objReport).then(() => toast("Report copied."))}
+              >
+                Copy report
+              </button>
+              <div className="spacer" />
+              <button
+                className="scope-btn"
+                onClick={() => {
+                  setObjReportOpen(false);
+                  setObjPickerOpen(true);
+                }}
+              >
+                Import again…
+              </button>
+              <button className="save-btn" onClick={() => setObjReportOpen(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {objPickerOpen && (
         <FolderPicker
           mode="folder"

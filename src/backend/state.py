@@ -63,6 +63,9 @@ class AppState:
         self._hb_stop: Optional[threading.Event] = None
         self._build_run_active: bool = False
         self.active_run_id: Optional[int] = None
+        self.hold_open: str = ""     # why the project can't be closed right now
+        self.queue_job: str = ""     # the overnight queue's job, while it runs
+        self.hook_plan = None       # the last comparison with integrated sources, until applied
 
         # Sync (#16). With a tracked project the session opens the local copy,
         # and the lock and binary store stay on the shared path. ``sync_hold``
@@ -101,6 +104,8 @@ class AppState:
     def _refuse_during_build_run(self) -> None:
         if self._build_run_active:
             raise ProjectError("A build run is in progress. Cancel it first.")
+        if self.hold_open:
+            raise ProjectError(self.hold_open)
 
     @property
     def shared_path(self) -> Optional[str]:
@@ -870,6 +875,7 @@ class AppState:
             except Exception:  # noqa: BLE001
                 logger.warning("Error releasing lock", exc_info=True)
         self._purge_temp()
+        self.hook_plan = None
         self.db = None
         self.project_path = None
         self.mode = None

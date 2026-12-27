@@ -18,8 +18,10 @@ Pure module: paths and bytes in, plain values out.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
+import re
 from typing import List, Optional
 
 # Version-control folders hold nothing a build is changed through.
@@ -27,6 +29,7 @@ HIDDEN_DIRS = {".git", ".svn", ".hg"}
 # The editor is for configuration and source text, not generated megabytes.
 MAX_OPEN_BYTES = 4 * 1024 * 1024
 _SNIFF_BYTES = 8192
+_LINE_ENDS = re.compile(r"\r\n|\r")
 
 
 class ProjectFileError(Exception):
@@ -51,7 +54,8 @@ def resolve(root: str, rel_path: str) -> str:
     rel = clean_rel(rel_path)
     base = os.path.realpath(root)
     full = os.path.realpath(os.path.join(base, rel.replace("/", os.sep)))
-    if full != base and not full.startswith(base + os.sep):
+    # join() adds no second separator to a drive's root.
+    if full != base and not full.startswith(os.path.join(base, "")):
         raise ProjectFileError("The path must be inside the project folder.")
     return full
 
@@ -106,6 +110,61 @@ def as_text(data: bytes) -> tuple:
     except UnicodeDecodeError:
         return (data.decode("utf-8", errors="replace"), False,
                 "This file isn't UTF-8 text, so it can't be changed here.")
+
+
+def _lossless(error):
+    """Five bytes mean nothing in the Windows code page. They become the character
+    with their number, and back. A character that isn't in the code page is written
+    as UTF-8: the rest of the file must not change for it."""
+    if isinstance(error, UnicodeDecodeError):
+        return "".join(map(chr, error.object[error.start:error.end])), error.end
+    part = error.object[error.start:error.end]
+    return b"".join(bytes([ord(c)]) if c in _UNDEFINED else c.encode("utf-8", "replace")
+                    for c in part), error.end
+
+
+_UNDEFINED = "\x81\x8d\x8f\x90\x9d"
+codecs.register_error("archvalidator-lossless", _lossless)
+
+
+def decode_any(data: bytes) -> tuple:
+    """``(text, codec)``; ``encode_like`` gives the same bytes back. Older C
+    sources often aren't UTF-8 but in Windows' code page."""
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="archvalidator-lossless"), "cp1252"
+
+
+def decode_by_line(data: bytes) -> str:
+    """The text of a UTF-8 file that an editor added lines to in the Windows code
+    page. As a whole it's neither, but each line is one of them."""
+    return "".join(decode_any(line)[0] for line in data.splitlines(keepends=True))
+
+
+def encode_like(text: str, original: Optional[bytes]) -> bytes:
+    """The text in the encoding of the file it replaces: a '°' in a string must
+    stay the one byte it was, or the program changes."""
+    if original is not None and decode_any(original)[1] == "cp1252":
+        return text.encode("cp1252", errors="archvalidator-lossless")
+    return text.encode("utf-8", errors="replace")
+
+
+def imported_text(data: bytes) -> str:
+    """The text a source import makes of a C file's bytes."""
+    return _LINE_ENDS.sub("\n", data.decode("utf-8", errors="replace"))
+
+
+def exact_text(root: str, rel_path: str, imported: str) -> Optional[str]:
+    """The file's text with the characters an import couldn't read (U+FFFD), line
+    for line. None when the file on disk isn't the one that was imported."""
+    try:
+        data = read_bytes(root, rel_path) if root else None
+    except ProjectFileError:
+        return None
+    if data is None or imported_text(data) != _LINE_ENDS.sub("\n", imported):
+        return None
+    return _LINE_ENDS.sub("\n", decode_any(data)[0])
 
 
 def open_text(root: str, rel_path: str) -> dict:

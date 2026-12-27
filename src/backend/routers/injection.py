@@ -26,12 +26,14 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from ..deps import get_bus, get_state
+from ..deps import get_bus, get_jobs, get_state
 from ..events import EventBus
+from ..jobs import JobManager
 from ..security import require_token
 from ..state import AppState, ProjectError
 
 from Application_Logic import Logic_Code_Injection as injection
+from Application_Logic import Logic_Hook_Import as hook_import
 from Application_Logic import Logic_Project_Files as project_files
 from Application_Logic import Logic_Test_Builds as test_builds
 from Application_Logic.Logic_File_Locking import FileLockManager
@@ -370,7 +372,9 @@ def save_file(test_project_id: int, body: FileContentBody,
                 _text, editable, reason = project_files.as_text(data)
                 if not editable:
                     raise ProjectError(reason)
-                base_hash = project_files.sha256_bytes(data)
+                # The stored source isn't byte for byte the file, so it can't
+                # tell whether the file changed.
+                base_hash = project_files.sha256_bytes(data) if _where == "disk" else None
         db.save_test_project_file(test_project_id, rel_path, body.content, base_hash)
         bus.publish("db-changed", {"reason": "test-file-saved", "id": test_project_id})
         return {"id": test_project_id, "rel_path": rel_path, "created": not known}
@@ -422,6 +426,98 @@ def changes(test_project_id: int, state: AppState = Depends(get_state)) -> dict:
                  "original_changed": False, "hooks_lost": 0}
                 for rel, n in sorted(hooks.items())]
         return {"folder": folder, "files": sorted(out, key=lambda x: x["rel_path"].casefold())}
+    return _guard(go)
+
+
+# ----------------------------------------------------------------------
+# Hooks from sources that already have the test code in them
+# ----------------------------------------------------------------------
+class CompareBody(BaseModel):
+    folder: str
+    # The version the test code was written into. Empty: the release's source.
+    original_folder: str = ""
+
+
+@router.get("/projects/{test_project_id}/integrated")
+def integrated_last(test_project_id: int, state: AppState = Depends(get_state)) -> dict:
+    """The folders of the last import, to do it again."""
+    def go():
+        db = _require_test_project(state, test_project_id)
+        last = hook_import.last_import(db, test_project_id)
+        return {"folder": last.get("folder", ""), "original_folder": last.get("original_folder", ""),
+                "hooks": len(last.get("hooks", {})), "files": len(last.get("files", {}))}
+    return _guard(go)
+
+
+@router.post("/projects/{test_project_id}/integrated/compare")
+def integrated_compare(test_project_id: int, body: CompareBody,
+                       state: AppState = Depends(get_state),
+                       jobs: JobManager = Depends(get_jobs)) -> dict:
+    """Compare a folder that has the test code in it with the originals. Runs as
+    the ``compare_integrated`` job, whose result is the plan to review."""
+    def go():
+        db = state.require_edit()
+        _require_test_project(state, test_project_id)
+        for folder in filter(None, (body.folder, body.original_folder)):
+            if not os.path.isdir(folder):
+                raise ProjectError(f"Not a folder: {folder}")
+        if not body.folder:
+            raise ProjectError("Choose the folder with the integrated sources.")
+        if body.original_folder and os.path.realpath(body.original_folder) == os.path.realpath(body.folder):
+            raise ProjectError("Both folders are the same.")
+        active = state.require_releases().get_active_release()
+        if active is None:
+            raise ProjectError("There's no active release.")
+        job = jobs.start("compare_integrated", {
+            "test_project_id": test_project_id, "release_id": active.id, "folder": body.folder,
+            "original_folder": body.original_folder, "db_path": db.db_path,
+            "project_folder": _project_folder(state, test_project_id)})
+        return job.public()
+    return _guard(go)
+
+
+def _hook_plan(state: AppState, test_project_id: int, plan_id: str):
+    plan = state.hook_plan
+    if (plan is None or plan.plan_id != plan_id or plan.test_project_id != test_project_id
+            or plan.db_path != state.require_open().db_path):
+        raise ProjectError("This comparison is no longer there. Compare again.")
+    return plan
+
+
+@router.get("/projects/{test_project_id}/integrated/{plan_id}/file")
+def integrated_file(test_project_id: int, plan_id: str, rel_path: str = Query(...),
+                    state: AppState = Depends(get_state)) -> dict:
+    """One compared file: the original and the integrated text."""
+    def go():
+        plan = _hook_plan(state, test_project_id, plan_id)
+        p = plan.plans.get(rel_path)
+        if p is None:
+            raise ProjectError(f"Not in the comparison: {rel_path}")
+        return {"rel_path": rel_path, "original": plan.originals.get(rel_path) or "",
+                "integrated": p.text}
+    return _guard(go)
+
+
+class ApplyPlanBody(BaseModel):
+    # rel_path -> hooks | file | new | skip. A file that isn't named keeps its default.
+    choices: dict[str, str] = {}
+
+
+@router.post("/projects/{test_project_id}/integrated/{plan_id}/apply")
+def integrated_apply(test_project_id: int, plan_id: str, body: ApplyPlanBody,
+                     state: AppState = Depends(get_state),
+                     bus: EventBus = Depends(get_bus)) -> dict:
+    def go():
+        db = state.require_edit()
+        _require_test_project(state, test_project_id)
+        plan = _hook_plan(state, test_project_id, plan_id)
+        try:
+            done = hook_import.apply(db, plan, body.choices)
+        except ValueError as e:
+            raise ProjectError(str(e)) from e
+        state.hook_plan = None
+        bus.publish("db-changed", {"reason": "hooks-imported", "id": test_project_id})
+        return done
     return _guard(go)
 
 
@@ -483,6 +579,17 @@ def source_content(rel_path: str = Query(...),
 # ----------------------------------------------------------------------
 # Injection hooks
 # ----------------------------------------------------------------------
+def _refuse_half(db, injection_id: int) -> None:
+    """Moving one half of a replacement would switch off the lines next to it."""
+    hook = db.get_injection(injection_id)
+    if hook is None:
+        return
+    hooks = db.list_injections(hook["test_project_id"], hook["src_file_path"])
+    if any(injection_id in (hooks[a]["id"], hooks[b]["id"]) for a, b in injection.pairs(hooks)):
+        raise ProjectError("This hook belongs to a replacement of original lines, so it can't be "
+                           "moved. Delete it, or import the integrated sources again.")
+
+
 class InjectionBody(BaseModel):
     injection_id: Optional[int] = None   # present → update, absent → add
     src_file_path: str
@@ -502,17 +609,18 @@ def list_injections(test_project_id: int, src_file_path: Optional[str] = None,
         db = state.require_open()
         rows = db.list_injections(test_project_id, src_file_path)
         # Annotate each hook with its current resolution against live source.
-        out = []
+        by_file: dict = {}
         for r in rows:
+            by_file.setdefault(r["src_file_path"], []).append(r)
+        for rel_path, hooks in by_file.items():
             try:
-                lines = _read_production_lines(state, r["src_file_path"])
-                res = injection.resolve_injection(
-                    lines, r["line_above_code"], r["line_below_code"])
+                found = injection.resolve_all(_read_production_lines(state, rel_path), hooks)
             except ProjectError:
-                res = {"index": None, "confidence": 0, "anchor": "none"}
-            out.append({**r, "resolved_index": res["index"],
-                        "confidence": res["confidence"], "anchor": res["anchor"]})
-        return {"injections": out}
+                found = [{"index": None, "confidence": 0, "anchor": "none", "reason": ""}] * len(hooks)
+            for r, res in zip(hooks, found):
+                r.update(resolved_index=res["index"], confidence=res["confidence"],
+                         anchor=res["anchor"], reason=res["reason"])
+        return {"injections": rows}
     return _guard(go)
 
 
@@ -524,6 +632,8 @@ def upsert_injection(test_project_id: int, body: InjectionBody,
         db = state.require_edit()
         _require_test_project(state, test_project_id)
         above, below = body.line_above_code, body.line_below_code
+        if body.at_index is not None and body.injection_id is not None:
+            _refuse_half(db, body.injection_id)
         if body.at_index is not None:
             above, below = injection.anchor_context(
                 _read_production_lines(state, body.src_file_path), body.at_index)
@@ -592,6 +702,7 @@ def shift(injection_id: int, body: ShiftBody,
         text = _production_provider(state).read_file(inj["src_file_path"])
         if text is None:
             raise ProjectError(f"No such source file: {inj['src_file_path']}")
+        _refuse_half(db, injection_id)
         lines = injection.source_lines(text)
         bounds = _function_bounds(inj["src_file_path"], text, inj["function_name"])
         result = injection.shift_injection(
@@ -655,9 +766,10 @@ def export(test_project_id: int, body: ExportBody,
             release_id = state.require_releases().get_active_release().id
         require_clean_lock(state, release_id, body.continue_anyway, body.continue_reason)
         provider = _production_provider(state, release_id)
+        folder = _project_folder(state, test_project_id)
         files, conflicts = test_builds.render_hooked_files(
-            db, provider, test_project_id, body.mode)
-        written = [test_builds.write_source_file(out_dir, rel_path, text)
+            db, provider, test_project_id, body.mode, folder)
+        written = [test_builds.write_source_file(out_dir, rel_path, text, folder)
                    for rel_path, text in files.items()]
 
         return {"out_dir": out_dir, "count": len(written),

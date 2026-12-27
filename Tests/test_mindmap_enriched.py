@@ -141,23 +141,21 @@ def test_agent_tools_get_function_and_call_graph():
     
     # 1. Test get_function
     func_info = executor.get_function("Door_Init")
-    assert "Function: Door_Init" in func_info
-    assert "File: door.c" in func_info
-    assert "Address: 0x1000" in func_info
-    assert "Calls out to:" in func_info
-    assert "- Door_Lock" in func_info
+    assert "## Door_Init" in func_info
+    assert "door.c:5; its source isn't available" in func_info
+    assert "calls: Door_Lock" in func_info
     assert "if (g_status == 0)" in func_info
     
     # Test get_function name autocomplete / fallback
     func_info_fuzzy = executor.get_function("init")
-    assert "Function: Door_Init" in func_info_fuzzy
+    assert "this is the closest" in func_info_fuzzy and "## Door_Init" in func_info_fuzzy
     
     # 2. Test get_call_graph forward
     graph_forward = executor.get_call_graph("Door_Init", depth=1, direction="forward")
-    assert "Callee Graph for Door_Init" in graph_forward
-    assert "-> Door_Lock" in graph_forward
+    assert "Calls made by Door_Init" in graph_forward
+    assert "  Door_Lock  door.c:20" in graph_forward
     
     # Test get_call_graph backward
     graph_backward = executor.get_call_graph("Door_Lock", depth=1, direction="backward")
-    assert "Caller Graph for Door_Lock" in graph_backward
-    assert "<- Door_Init" in graph_backward
+    assert "Callers of Door_Lock" in graph_backward
+    assert "  Door_Init  door.c:5" in graph_backward

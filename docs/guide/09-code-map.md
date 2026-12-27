@@ -23,23 +23,23 @@ When the release has [several symbol files](04-releases-and-baselines.md#several
 
 ## Verifying the call graph with object files
 
-Source-derived edges come from reading the C text, so they can include calls the compiler never built (inside a disabled `#ifdef`, for example). If you have the build-output **object files (`.o`)** for the release, the Code Map can check every edge against the compiler's own records.
+Source-derived edges come from reading the C text, so they can include calls the compiler never built (inside a disabled `#ifdef`, for example), and miss calls a macro makes. The Code Map can check them against what the compiler really produced, from two places:
 
-1. Click the **Objects** badge in the sidebar and choose the build-output folder (all `*.o` files below it are scanned; each file is read once).
-2. Rebuild the Code Map.
+- **The linked image (RH850 only).** When the map is built, the calls are read from the instructions of the release's ELF. Nothing extra to import. If the file is gone or was built again since, the calls from the last Code Map are kept.
+- **The object files (`.o`)** of the release's build, for every processor. Click the **Objects** badge in the sidebar and choose the build-output folder. All `.o` and `.obj` files below it are scanned, and each is read once. The links appear at once, without building the map again.
 
-The graph then shows two kinds of edges, explained in the legend:
+The graph then shows two kinds of edges:
 
-- **Solid (verified)** — the compiler emitted this call: a relocation in the object file names the target, or the debug info records the callee as inlined into the caller.
-- **Dashed (source-only)** — seen in the source but not confirmed by the object files. Often an `#ifdef` that is disabled in this build. It can also be a call within one file that needed no relocation, so a dashed edge is a prompt to check, not proof of an error.
+- **Solid (verified)**: the compiler emitted this call. Taking a function's address, for example to register a callback, is not a call. A relocation or instruction names the target, or the debug info records the callee as inlined into the caller.
+- **Dashed (source-only)**: seen in the source but not confirmed. Often an `#ifdef` that is disabled in this build. Outside RH850 it can also be a call within one file that needed no relocation, so a dashed edge is a prompt to look, not proof that the call is missing.
 
-This works without disassembly, so it also covers targets the disassembler doesn't support (e.g. RH850). Objects built with **link-time optimization (LTO)** contain compiler intermediate code rather than machine code; they are listed as skipped instead of being imported.
+A confirmed call that the source doesn't show, such as one made by a macro or in generated code, is added to the map.
 
-The same relocations name the variables each function references, which [parameter port tests](02-validation-workspace.md#call-tree-test-columns) use.
+**When links are missing**, click the **Objects** badge to open the **import report**. It lists the processor and compiler, the code sections found, how many calls were read and how many fit the Code Map, and says what looks wrong. **Copy report** puts it on the clipboard, to send to someone who can help. It holds file, section and function names, but no code.
+
+Works with any section names (`#pragma ghs section`, AUTOSAR MemMap) and with toolchains that put a `_` before every symbol, such as Green Hills and Renesas CC-RH. Objects built with **link-time optimization (LTO)** contain compiler intermediate code rather than machine code; they are listed as failed, and the rest still import.
 
 The object files are an addition to the release, never a replacement for its ELF: addresses and sizes still come from the linked binary.
-
-**Inlined functions.** When the optimizer inlines a function into its callers, the function often has no symbol of its own, so a debugger can't find it even though its code runs. The debug info still records every inline expansion; those functions are offered in the Workspace **match picker** tagged *inlined* (no address), so a port isn't flagged as missing just because its function was inlined.
 
 ## Building / refreshing it
 

@@ -94,6 +94,10 @@ class JobManager:
         self.executor.submit(self._run, job, self._handlers[kind], params or {})
         return job
 
+    def handler(self, kind: str) -> Handler:
+        """A kind's own work, for a job that does it as one of its steps."""
+        return self._handlers[kind]
+
     def running_kinds(self, exclude: tuple[str, ...] = ()) -> list[str]:
         """Kinds of the jobs queued or running, without those in ``exclude``."""
         with self._lock:

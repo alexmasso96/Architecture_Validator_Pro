@@ -49,6 +49,9 @@ function ReleaseViews({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+// Jobs that last all night or show their progress in a place of their own.
+const OWN_PROGRESS = new Set(["test_build_run", "target_test_debug", "ai_queue"]);
+
 function basename(path: string | null): string {
   if (!path) return "Untitled";
   const parts = path.split(/[\\/]/);
@@ -347,6 +350,7 @@ export default function App() {
           setActiveTab("Workspace");
         }}
         onPrefs={() => setPrefsOpen(true)}
+        toast={toast}
       />
 
       {status.lock_lost && (
@@ -465,7 +469,7 @@ export default function App() {
           )}
           {visited.has("Change Log") && (
             <ViewSlot active={activeTab === "Change Log"}>
-              <ChangeLog toast={toast} />
+              <ChangeLog toast={toast} canEdit={canEdit} />
             </ViewSlot>
           )}
         </ReleaseViews>
@@ -488,9 +492,8 @@ export default function App() {
       )}
 
       <JobProgressOverlay
-        // A build run lasts all night and shows its progress on its own page.
         jobs={[
-          ...Object.values(activeJobs).filter((j) => j.kind !== "test_build_run" && j.kind !== "target_test_debug"),
+          ...Object.values(activeJobs).filter((j) => !OWN_PROGRESS.has(j.kind)),
           ...syncJobs,
         ]}
         onCancel={(id) => {

@@ -7,13 +7,18 @@ UI/tab_code_map.py and calls into these functions; after Phase 1 the FastAPI
 `build_code_map` job kind, `compute_graph_levels` feeds the graph endpoint).
 """
 import html
+import json
 import logging
 import os
+import threading
 from collections import deque
 
 logger = logging.getLogger(__name__)
 
 MAX_GRAPH_NODES = 60
+# Around reading the object links and saving the map with them: a map build and an
+# object import can run at the same time.
+map_lock = threading.Lock()
 
 
 def build_code_map_job(db_path, elf_hash, elf_path, source_dir, model_id,
@@ -31,7 +36,6 @@ def build_code_map_job(db_path, elf_hash, elf_path, source_dir, model_id,
 
     Returns the code_map dict; raises on failure.
     """
-    import json
     from pathlib import Path
     from Application_Logic.Logic_Database import ProjectDatabase
     from core.elf_parser import ELFParser
@@ -126,26 +130,35 @@ def build_code_map_job(db_path, elf_hash, elf_path, source_dir, model_id,
         object_edges = None
         if release_id is not None and wdb.has_release_objects(release_id):
             progress_cb("Loading compiler-verified call edges from the object dataset…")
-            object_edges = wdb.get_release_object_edges(release_id)
-            for inl in wdb.get_release_inlined_functions(release_id):
-                object_edges.add((inl["caller"], inl["name"]))
+            from Application_Logic.Logic_Object_Import import object_links
+            object_edges, _refs, outdated = object_links(wdb, release_id)
+            if outdated:
+                progress_cb("The object files were read by an older version of the app. Import "
+                            "them again to see every link.")
+
+        images = [(f["elf_path"], f["elf_hash"]) for f in files] if files else [(elf_path, elf_hash)]
+        image_edges = read_images(wdb, release_id, images, progress_cb)
 
         progress_cb("Building code map (call graph & symbol join)…")
+        symbol_names: dict = {}
         # Pass the probe result so build_code_map doesn't re-disassemble to decide
         # (per component, a ComponentParsers carries its own probe results).
         code_map = build_code_map(wparser, code_index, source_root=source_dir or "",
                                   prefer_source_calls=not has_call_tree,
-                                  object_edges=object_edges)
+                                  object_edges=object_edges, image_edges=image_edges,
+                                  names_out=symbol_names)
         # Call-tree Test columns compare this against their run time to flag
         # verdicts recorded against an older build as stale.
         import datetime as _dt
         code_map["built_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
+        code_map["image_hashes"] = [h for _p, h in images if h]
+
         # Commit on the worker's own connection → durable immediately, no project
         # Save required, nothing lost if the user doesn't hit Save afterwards.
         # One map per release — every architecture model sees the same one.
         progress_cb("Saving code map…")
-        wdb.save_release_code_map(json.dumps(code_map), release_id=release_id)
+        confirm_and_save(wdb, release_id, code_map, symbol_names)
         wdb.set_meta("code_map_index_state", "done")
         wdb.commit()
         return code_map
@@ -154,6 +167,71 @@ def build_code_map_job(db_path, elf_hash, elf_path, source_dir, model_id,
             wdb.close()
         except Exception:
             pass
+
+
+def _is_elf(path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def confirm_and_save(db, release_id, code_map: dict, symbol_names=None) -> None:
+    """Save a release's Code Map with the calls its object files confirm now: they
+    may have been imported, or removed, while the map was built."""
+    from Application_Logic.Logic_Code_Map import verify_calls
+    from Application_Logic.Logic_Object_Import import object_links
+    with map_lock:
+        if release_id is not None:
+            calls, refs = None, ()
+            if db.has_release_objects(release_id):
+                calls, refs, _old = object_links(db, release_id)
+            verify_calls(code_map, calls, symbol_names, refs)
+        db.save_release_code_map(json.dumps(code_map), release_id=release_id)
+
+
+def read_images(db, release_id, images, progress_cb=lambda msg: None) -> set:
+    """The calls in a release's linked images, ``images``: [(path, hash)]. RH850: no
+    disassembler the app has reads it, but the native parser finds the calls."""
+    from core.elf_parser import image_calls
+    kept = _kept_image_calls(db, release_id, [h for _p, h in images])
+    out, by_image = set(), []
+    for path, wanted in images:
+        found = image_calls(path, wanted)
+        if found is not None:
+            by_image.append((found, wanted))
+        elif kept:
+            out |= kept
+            progress_cb(f"The linked image isn't at {path} any more, or it was built again. "
+                        "Its calls are kept from the last Code Map.")
+        elif path and _is_elf(path):
+            progress_cb(f"⚠ The file at {path} isn't the one that was imported, so its calls "
+                        "weren't read. Import it again.")
+        elif path and not os.path.exists(path):
+            progress_cb(f"The linked image isn't at {path} any more, so no calls were read from it.")
+    if len(by_image) > 1:
+        # Bootloader and application both have an Init(). Only what both do is sure.
+        have = [set(db.get_function_names(h)) if h else set() for _f, h in by_image]
+        shared = {n for i, a in enumerate(have) for b in have[i + 1:] for n in a & b}
+        for n, (found, _h) in enumerate(by_image):
+            out |= {p for p in found if p[0] not in shared or all(
+                p in other for m, (other, _x) in enumerate(by_image) if m != n and p[0] in have[m])}
+    else:
+        out |= {p for found, _h in by_image for p in found}
+    if out:
+        progress_cb(f"{len(out)} calls read from the linked image.")
+    return out
+
+
+def _kept_image_calls(db, release_id, hashes) -> set:
+    """The calls of the linked images in the Code Map there is, if it was built
+    from the same ones."""
+    old = db.get_release_code_map(release_id) if release_id is not None else None
+    if not old or old.get("image_hashes") != [h for h in hashes if h]:
+        return set()
+    return {(name, callee) for name, f in (old.get("functions") or {}).items()
+            for callee in f.get("image_calls") or ()}
 
 
 def build_callers_map(functions):

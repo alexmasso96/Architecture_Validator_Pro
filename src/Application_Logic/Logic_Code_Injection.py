@@ -24,6 +24,7 @@ this module is pure logic so it stays unit-testable without a project file.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import List, Optional, Tuple
 
@@ -37,14 +38,23 @@ CONFIDENCE_NONE = 0    # conflict
 # Lines of code kept on each side of a hook. Blank and comment lines don't count.
 ANCHOR_CONTEXT = 3
 
+# A pair of hooks that replaces original lines: the first switches them off, the
+# second, the next hook of that file, ends that and holds the new lines. The first
+# carries a digest of the lines, so a release that changed them is noticed.
+REPLACE_START = "#if 0 /* original, replaced for the test build"
+REPLACE_END = "#endif"
+_PAIR_DIGEST = re.compile(r"replaced for the test build, ([0-9a-f]{8}) \*/")
+
+_BOM = "\ufeff"
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 
 
 def source_lines(text: str) -> List[str]:
     """Splits text the way the editor does, so its line numbers match ours.
-    ``str.splitlines`` also breaks on form feeds, which old C files can hold."""
-    return _LINE_BREAK.split(text)
+    ``str.splitlines`` also breaks on form feeds, which old C files can hold. A
+    byte order mark isn't part of the first line."""
+    return _LINE_BREAK.split(text.removeprefix(_BOM))
 
 
 def clean_line(line: str) -> str:
@@ -56,21 +66,23 @@ def clean_line(line: str) -> str:
     """
     if line is None:
         return ""
-    s = _BLOCK_COMMENT.sub("", line)
+    s = _BLOCK_COMMENT.sub("", line.removeprefix(_BOM))
     idx = s.find("//")
     if idx != -1:
         s = s[:idx]
     return s.strip()
 
 
-def anchor_context(file_lines: List[str], index: int) -> Tuple[str, str]:
-    """The ``(line_above_code, line_below_code)`` for a splice at ``index``."""
+def anchor_context(file_lines: List[str], index: int,
+                   context: int = ANCHOR_CONTEXT) -> Tuple[str, str]:
+    """The ``(line_above_code, line_below_code)`` for a splice at ``index``, with
+    ``context`` lines of code on each side."""
     def take(order) -> List[str]:
         picked, code = [], 0
         for i in order:
             picked.append(file_lines[i])
             code += 1 if clean_line(file_lines[i]) else 0
-            if code == ANCHOR_CONTEXT:
+            if code == context:
                 break
         return picked
 
@@ -140,6 +152,10 @@ def resolve_injection(file_lines: List[str], line_above: str,
     else:
         anchor = "above" if up else "below"
     exact = bool(up or not above) and bool(down or not below) and ties == 1
+    if max(len(above), len(below)) > ANCHOR_CONTEXT:
+        # The anchor was made longer because the nearest lines are in several
+        # places. Then only all of it tells this place from the others.
+        exact = exact and up == len(above) and down == len(below)
     return {"index": index, "anchor": anchor,
             "confidence": CONFIDENCE_EXACT if exact else CONFIDENCE_SINGLE}
 
@@ -223,37 +239,124 @@ def shift_injection(file_lines: List[str], injection_id: int,
             "line_below_code": new_below, "offset_lines": new_offset}
 
 
-def apply_injections(file_text: str, injections: List[dict]) -> Tuple[str, List[dict]]:
+def in_function(lines: List[str], index: int, name: str) -> bool:
+    """Whether the place is inside the function ``name``: the text before the
+    brace that opens the code around it names it."""
+    depth = 0
+    for n in range(min(index, len(lines)) - 1, -1, -1):
+        line = lines[n]
+        for ch in reversed(clean_line(line)):
+            if ch == "}":
+                depth += 1
+            elif ch == "{" and depth:
+                depth -= 1
+            elif ch == "{" and not line[:1].isspace():
+                head = [clean_line(line)]
+                for above in reversed(lines[max(0, n - 8):n]):
+                    text = clean_line(above)
+                    if text.endswith((";", "}")) or text.startswith("#"):
+                        break
+                    head.append(text)
+                return re.search(rf"\b{re.escape(name)}\b", " ".join(head)) is not None
+    return False
+
+
+def lines_digest(lines: List[str]) -> str:
+    """Of the code in the lines: blanks and comments don't count."""
+    code = "\n".join(filter(None, (clean_line(line) for line in lines)))
+    return hashlib.sha256(code.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def replace_start(lines: List[str]) -> str:
+    """The code of the hook that switches ``lines`` off."""
+    return f"{REPLACE_START}, {lines_digest(lines)} */"
+
+
+def pairs(injections: List[dict]) -> List[Tuple[int, int]]:
+    """Positions of the two halves of each replacement in one file's hooks."""
+    ordered = sorted(range(len(injections)), key=lambda n: injections[n].get("id") or 0)
+    return [(a, b) for a, b in zip(ordered, ordered[1:])
+            if (injections[a].get("injected_code") or "").startswith(REPLACE_START)
+            and (injections[b].get("injected_code") or "").startswith(REPLACE_END)]
+
+
+def resolve_all(file_lines: List[str], injections: List[dict]) -> List[dict]:
+    """:func:`resolve_injection` for all hooks of one file, which can rule each
+    other out. ``reason`` says why a hook was turned into a conflict here:
+
+    * ``unsure``: the place of a replacement isn't certain. Switching code off in
+      another function would be worse than leaving it out.
+    * ``pair``: the other half of the replacement has no place. '#if 0' alone
+      would switch off the rest of the file.
+    * ``changed``: this release has other code where the replaced lines were.
+      Switching that off would hide the change.
+    * ``inside``: the hook is in the middle of lines that are switched off.
+    """
+    found = [dict(resolve_injection(file_lines, i.get("line_above_code", ""),
+                                    i.get("line_below_code", "")), reason="", order=1)
+             for i in injections]
+    for i, r in zip(injections, found):
+        # Two functions can hold the same code, and only one be left in a release.
+        if (r["index"] is not None and i.get("function_name")
+                and not in_function(file_lines, r["index"], i["function_name"])):
+            r["confidence"] = min(r["confidence"], CONFIDENCE_SINGLE)
+
+    def conflict(n: int, reason: str) -> None:
+        found[n].update(index=None, confidence=CONFIDENCE_NONE, anchor="none", reason=reason)
+
+    in_pairs = pairs(injections)
+    for a, b in in_pairs:
+        found[a]["order"], found[b]["order"] = 2, 0
+        start, end = found[a]["index"], found[b]["index"]
+        if start is None or end is None or start >= end:
+            reason = "pair"
+        elif min(found[a]["confidence"], found[b]["confidence"]) < CONFIDENCE_EXACT:
+            reason = "unsure"
+        else:
+            digest = _PAIR_DIGEST.search(injections[a]["injected_code"])
+            changed = digest and digest[1] != lines_digest(file_lines[start:end])
+            reason = "changed" if changed else ""
+        if reason:
+            conflict(a, reason)
+            conflict(b, reason)
+    placed = [(a, b) for a, b in in_pairs if found[a]["index"] is not None]
+    meet = {n for a, b in placed for c, d in placed if a != c
+            and found[a]["index"] < found[d]["index"] and found[c]["index"] < found[b]["index"]
+            for n in (a, b, c, d)}
+    for n in meet:
+        conflict(n, "unsure")
+    halves = {n for pair in in_pairs for n in pair}
+    for a, b in in_pairs:
+        if found[a]["index"] is None:
+            continue
+        for n, other in enumerate(found):
+            if (n not in halves and other["index"] is not None
+                    and found[a]["index"] < other["index"] < found[b]["index"]):
+                conflict(n, "inside")
+    return found
+
+
+def apply_injections(file_text: str, injections: List[dict],
+                     into: Optional[str] = None) -> Tuple[str, List[dict]]:
     """Splice every resolvable hook in ``injections`` into ``file_text``.
 
     Returns ``(new_text, results)`` where each result is ``{injection_id, index,
-    confidence, applied}``. Insertions are applied bottom-up so earlier indices
-    stay valid, and conflicts (confidence 0) are skipped and reported.
+    confidence, applied, reason}``. Conflicts are skipped and reported. ``into``
+    is the same text, line for line, with characters ``file_text`` lost.
     """
     lines = source_lines(file_text)
-
-    resolved = []
-    for inj in injections:
-        r = resolve_injection(lines, inj.get("line_above_code", ""),
-                              inj.get("line_below_code", ""))
-        resolved.append((inj, r))
-
-    results = []
-    # Apply highest index first so lower insertions don't shift pending ones.
-    for inj, r in sorted(resolved, key=lambda t: (t[1]["index"] is None,
-                                                  t[1]["index"] or 0),
-                         reverse=True):
-        idx = r["index"]
-        applied = False
-        if idx is not None:
-            snippet = source_lines(inj.get("injected_code") or "")
-            lines[idx:idx] = snippet
-            applied = True
-        results.append({"injection_id": inj.get("id"), "index": idx,
-                        "confidence": r["confidence"], "applied": applied})
-
-    new_text = "\n".join(lines)
-    # Preserve the original order of results for the caller.
-    order = {inj.get("id"): i for i, inj in enumerate(injections)}
-    results.sort(key=lambda d: order.get(d["injection_id"], 0))
-    return new_text, results
+    resolved = resolve_all(lines, injections)
+    if into is not None:
+        lines = source_lines(into)
+    # From the end, so earlier places stay right. At one place, a replacement's
+    # end comes first and the start of one last: a hook there stays outside it.
+    for n in sorted((n for n, r in enumerate(resolved) if r["index"] is not None), reverse=True,
+                    key=lambda n: (resolved[n]["index"], resolved[n]["order"],
+                                   injections[n].get("id") or 0, n)):
+        at = resolved[n]["index"]
+        lines[at:at] = source_lines(injections[n].get("injected_code") or "")
+    mark = _BOM if (file_text if into is None else into).startswith(_BOM) else ""
+    return mark + "\n".join(lines), [
+        {"injection_id": i.get("id"), "index": r["index"], "confidence": r["confidence"],
+         "applied": r["index"] is not None, "reason": r["reason"]}
+        for i, r in zip(injections, resolved)]

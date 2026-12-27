@@ -148,15 +148,30 @@ def strip_leading_underscore(name: str) -> str:
     return name[1:] if name and name.startswith("_") and len(name) > 1 else name
 
 
+def defined_functions(data: dict) -> List[str]:
+    """The function symbols a parsed file defines itself."""
+    return [s.get("name", "") for s in data.get("symbols") or []
+            if s.get("symbol_type") == "STT_FUNC"
+            and s.get("section") not in ("UNDEF", "ABS", "", None)]
+
+
+def has_symbol_prefix(defined, known_functions=()) -> bool:
+    """Whether a set of object files comes from a leading-underscore toolchain.
+    With only a few functions to go by, the release's own function names decide:
+    '_Foo' is Foo when the release has a Foo and no _Foo."""
+    if uses_leading_underscore(defined):
+        return True
+    known = set(known_functions)
+    under = [n for n in defined if n.startswith("_") and n not in known]
+    return bool(under) and sum(1 for n in under if n[1:] in known) * 2 > len(under)
+
+
 def normalize_native_output(data: dict) -> bool:
     """Apply the leading-underscore normalization to rust_elf_parser JSON in
     place (symbols, functions, call edges, data references). Returns True when names were
     rewritten; records it as ``data["symbol_prefix_stripped"]``. DWARF-derived
     names (structures, globals, inlined functions) are already plain."""
-    defined_funcs = [s.get("name", "") for s in data.get("symbols") or []
-                     if s.get("symbol_type") == "STT_FUNC"
-                     and s.get("section") not in ("UNDEF", "ABS", "", None)]
-    if not uses_leading_underscore(defined_funcs):
+    if not uses_leading_underscore(defined_functions(data)):
         return False
     for s in data.get("symbols") or []:
         s["name"] = strip_leading_underscore(s.get("name", ""))
@@ -169,6 +184,29 @@ def normalize_native_output(data: dict) -> bool:
     logger.info("Leading-underscore symbol convention detected (e.g. Renesas "
                 "CC-RH): stripped one '_' from symbol names.")
     return True
+
+
+def image_calls(path, elf_hash: Optional[str] = None) -> Optional[set]:
+    """(caller, callee) of every direct call in a linked RH850 image, read from
+    its instructions by the native parser. Empty for other processors, whose
+    calls come from Capstone (extract_subcalls). None when the file can't be
+    read, or isn't the one with ``elf_hash``: a later build at the same place has
+    other calls."""
+    if not RUST_PARSER_AVAILABLE:
+        return set()
+    if not path or not os.path.isfile(str(path)):
+        return None
+    try:
+        data = json.loads(rust_elf_parser.parse_elf(str(path)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Couldn't read the calls of %s: %s", path, e)
+        return None
+    if elf_hash and data.get("elf_hash") != elf_hash:
+        return None
+    if (data.get("reference_info") or {}).get("relocatable", True):
+        return set()
+    normalize_native_output(data)
+    return {(e["from"], e["to"]) for e in data.get("call_edges") or []}
 
 
 def keep_function_name(name: str) -> bool:

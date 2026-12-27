@@ -4,8 +4,11 @@ import { api, ApiError } from "../api/client";
 import { useSSE } from "../api/useSSE";
 import type {
   AIProvider,
+  ChatContextBreakdown,
+  ChatUsage,
   JobPayload,
   ProvidersResponse,
+  ProviderUsage,
   TargetCheckReport,
   TargetConfig,
   TargetSnapshot,
@@ -16,7 +19,9 @@ import type {
 } from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
 import { renderMarkdown } from "../markdown";
+import { addUsage, ContextMeter, CreditsBar, creditText, TOKEN_HELP, tokenText, toolLabel } from "../components/AgentUsage";
 import { ModelSelect, streamChat } from "./AIChat";
+import { addToQueue } from "../components/AIQueue";
 
 // Target Tests: architecture tests on the real ECU through winIDEA.
 // Left: the tests, grouped into test suites (one per architecture model).
@@ -114,9 +119,10 @@ function ConnectionPanel({
   const [checking, setChecking] = useState(false);
   const [open, setOpen] = useState(false);
 
+  // Again each time the panel opens: the log folder is set in Preferences.
   useEffect(() => {
     api.get<TargetConfig>("/target-tests/config/target").then(setCfg).catch(() => {});
-  }, []);
+  }, [open]);
 
   const save = async (patch: Partial<TargetConfig>) => {
     try {
@@ -195,6 +201,9 @@ function ConnectionPanel({
               onBlur={(e) => save({ test_timeout_s: Number(e.target.value) })}
             />
           </label>
+          <div className="tt-muted" title="Set the folder in Preferences → Paths.">
+            {cfg.log_dir ? `Logs: ${cfg.log_dir}` : "No logs are written. Set a folder in Preferences → Paths."}
+          </div>
           <button onClick={check} disabled={checking || !!busy}>
             {checking ? "Checking…" : "Check connection"}
           </button>
@@ -220,8 +229,12 @@ interface TTurn {
   role: "user" | "assistant";
   content: string;
   tools?: { name: string; args: Record<string, unknown>; preview?: string; error?: boolean }[];
+  usage?: ChatUsage;
+  dropped?: number;
   error?: string;
 }
+
+const NO_USAGE: ChatUsage = { input_tokens: 0, output_tokens: 0, requests: 0, credits: {} };
 
 const CHAT_PREFS = "arch.targettests.chat.v1";
 
@@ -245,8 +258,40 @@ function ChatPanel({
   const [messages, setMessages] = useState<TTurn[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [usage, setUsage] = useState<ChatUsage>(NO_USAGE);
+  const [estimate, setEstimate] = useState<ChatContextBreakdown | null>(null);
+  const [account, setAccount] = useState<ProviderUsage | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  // A reply can arrive after another model was picked: it isn't about that one.
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+  const refreshAccount = useCallback((refresh = false) => {
+    const asked = pick.providerId;
+    if (!asked) return;
+    const show = (u: ProviderUsage | null) => {
+      if (pickRef.current.providerId === asked) setAccount(u);
+    };
+    api
+      .get<ProviderUsage>(`/ai/usage/${asked}${refresh ? "?refresh=true" : ""}`)
+      .then(show)
+      .catch(() => show(null));
+  }, [pick.providerId]);
+  useEffect(() => refreshAccount(), [refreshAccount]);
+
+  // This tab stays open behind Preferences: pick up accounts linked there.
+  useEffect(() => {
+    const onChange = () => {
+      api.get<ProvidersResponse>("/ai/providers").then((r) => setProviders(r.providers)).catch(() => {});
+      refreshAccount();
+    };
+    window.addEventListener("ai-settings-changed", onChange);
+    return () => window.removeEventListener("ai-settings-changed", onChange);
+  }, [refreshAccount]);
+
+  // The meter is about the last request; another model has another window.
+  useEffect(() => setEstimate(null), [pick.providerId, pick.model]);
 
   useEffect(() => {
     api
@@ -274,6 +319,7 @@ function ChatPanel({
 
   const send = async (text: string) => {
     if (!text.trim() || !pick.providerId || !pick.model || streaming) return;
+    const used = pick;
     const user: TTurn = { role: "user", content: text };
     let asst: TTurn = { role: "assistant", content: "", tools: [] };
     const base = [...messages, user];
@@ -299,6 +345,30 @@ function ChatPanel({
         },
         (ev) => {
           switch (ev.kind) {
+            case "context":
+              if (pickRef.current.providerId === used.providerId && pickRef.current.model === used.model) setEstimate(ev.data);
+              if (ev.data.dropped) asst = { ...asst, dropped: ev.data.dropped };
+              break;
+            case "usage": {
+              const u: Partial<ChatUsage> = {
+                input_tokens: ev.data.input_tokens ?? 0,
+                output_tokens: ev.data.output_tokens ?? 0,
+                cached_tokens: ev.data.cached_tokens ?? 0,
+                requests: 1,
+                last_input_tokens: ev.data.input_tokens,
+                credits: ev.data.credits ? { ai_credits: ev.data.credits } : {},
+              };
+              asst = { ...asst, usage: addUsage(asst.usage ?? {}, u) };
+              setUsage((s) => addUsage(s, u));
+              break;
+            }
+            case "credits": {
+              const spent = { credits: ev.data.delta };
+              asst = { ...asst, usage: addUsage(asst.usage ?? {}, spent) };
+              setUsage((s) => addUsage(s, spent));
+              if (ev.data.quota && pickRef.current.providerId === used.providerId) setAccount({ ...ev.data.quota, kind: "quota", signed_in: true });
+              break;
+            }
             case "tool":
               asst = { ...asst, tools: [...(asst.tools ?? []), { name: ev.data.name, args: ev.data.args }] };
               break;
@@ -330,6 +400,28 @@ function ChatPanel({
     } finally {
       setStreaming(false);
       abortRef.current = null;
+    }
+  };
+
+  // One entry per line that starts with "- ", so a list of questions is a night of work.
+  const queue = async (text: string) => {
+    const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+    const prompts = lines.length > 1 && lines.every((l) => /^[-*] /.test(l)) ? lines.map((l) => l.slice(2)) : [text.trim()];
+    try {
+      let message = "";
+      for (const prompt of prompts)
+        message = await addToQueue("target", prompt, {
+          provider_id: pick.providerId,
+          model: pick.model,
+          prompt,
+          allow_target_writes: allowWrites,
+          target_test_id: selected?.id ?? null,
+          model_id: selected?.model_id ?? null,
+        });
+      setInput("");
+      toast(message);
+    } catch (e) {
+      toast(`Could not add it: ${(e as Error).message}`);
     }
   };
 
@@ -367,6 +459,7 @@ function ChatPanel({
         <input type="checkbox" checked={allowFlash} onChange={(e) => setAllowFlash(e.target.checked)} />
         Allow flashing
       </label>
+      <CreditsBar providerId={pick.providerId} usage={account} session={usage} onRefresh={() => refreshAccount(true)} />
       <div className="tt-chat-msgs">
         {messages.length === 0 && (
           <div className="tt-chat-empty">
@@ -386,12 +479,16 @@ function ChatPanel({
           <div key={i} className={`tt-msg ${m.role}`}>
             {m.tools && m.tools.length > 0 && (
               <div className="tt-tools">
-                {m.tools.map((t, j) => (
-                  <div key={j} className={`tt-tool ${t.error ? "err" : ""}`} title={t.preview}>
-                    {t.name.startsWith("target_") ? "⚙" : "🔎"} {t.name}
-                    <span className="tt-muted"> {Object.values(t.args ?? {}).map(fmt).join(", ").slice(0, 60)}</span>
-                  </div>
-                ))}
+                {m.tools.map((t, j) => {
+                  const onTarget = t.name.startsWith("target_") || t.name.includes("target_test");
+                  const label = toolLabel(t);
+                  return (
+                    <div key={j} className={`tt-tool ${t.error ? "err" : ""}`} title={t.preview}>
+                      {onTarget ? "⚙" : "🔎"} {label.verb}
+                      <span className="tt-muted"> {(onTarget ? Object.values(t.args ?? {}).map(fmt).join(", ") : label.arg).slice(0, 60)}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
             {m.content &&
@@ -401,11 +498,30 @@ function ChatPanel({
                 <div>{m.content}</div>
               ))}
             {m.error && <div className="tt-err">{m.error}</div>}
+            {m.dropped ? (
+              <div className="tt-muted">The oldest {m.dropped} message(s) were left out to fit the context window.</div>
+            ) : null}
+            {m.usage && (m.usage.input_tokens || m.usage.output_tokens) ? (
+              <div className="tt-muted" title={TOKEN_HELP}>
+                {creditText(m.usage.credits) ? `${creditText(m.usage.credits)} · ` : ""}
+                {tokenText(m.usage)}
+                {m.usage.requests > 1 ? ` · ${m.usage.requests} requests` : ""}
+              </div>
+            ) : null}
           </div>
         ))}
         {streaming && <div className="tt-muted tt-thinking">Working…</div>}
         <div ref={endRef} />
       </div>
+      {estimate && (
+        <div className="tt-chat-ctx">
+          <ContextMeter
+            estimate={estimate}
+            lastInput={usage.last_input_tokens}
+            live={streaming ? messages[messages.length - 1]?.usage?.last_input_tokens : undefined}
+          />
+        </div>
+      )}
       <div className="tt-chat-input">
         <textarea
           value={input}
@@ -435,8 +551,26 @@ function ChatPanel({
             Send
           </button>
         )}
+        <button
+          disabled={!input.trim() || !pick.providerId || !pick.model}
+          title={
+            "Ask this later, for example overnight. The queue is ☾ at the top.\n" +
+            "A list with “- ” in front of each line becomes one entry per line.\n" +
+            "The AI never flashes the target from the queue."
+          }
+          onClick={() => queue(input)}
+        >
+          ☾
+        </button>
         {messages.length > 0 && !streaming && (
-          <button title="New conversation" onClick={() => setMessages([])}>
+          <button
+            title="New conversation"
+            onClick={() => {
+              setMessages([]);
+              setUsage(NO_USAGE);
+              setEstimate(null);
+            }}
+          >
             Clear
           </button>
         )}
@@ -932,6 +1066,18 @@ export function TargetTests({ toast, canEdit }: { toast: (m: string) => void; ca
             title="Run every approved test"
           >
             Run approved
+          </button>
+          <button
+            disabled={!canEdit || !tests.some((t) => t.status === "approved")}
+            onClick={() => {
+              const ids = tests.filter((t) => t.status === "approved").map((t) => t.id);
+              addToQueue("target_run", `Run ${ids.length} approved target test(s)`, { test_ids: ids })
+                .then(toast)
+                .catch((e) => toast(`Could not add it: ${(e as Error).message}`));
+            }}
+            title="Run every approved test later, for example overnight"
+          >
+            ☾ Queue approved
           </button>
         </div>
         <ConnectionPanel toast={toast} busy={busy} />

@@ -1,4 +1,4 @@
-import Editor, { DiffEditor, type OnMount } from "@monaco-editor/react";
+import Editor, { type OnMount } from "@monaco-editor/react";
 import {
   Fragment,
   useCallback,
@@ -25,8 +25,31 @@ import type {
 import { BUILD_SETTINGS_EVENT } from "../settings";
 import { useConfirm } from "../components/ConfirmDialog";
 import { FolderPicker } from "../components/FolderPicker";
+import { HookImport } from "../components/HookImport";
+import { TextDiff } from "../components/TextDiff";
 import { FileIcon, FolderIcon } from "../components/Icons";
 import { buildFileTree, type TreeNode } from "../fileTree";
+
+// An import of integrated sources replaces original lines with two hooks that
+// follow each other: one switches the lines off, the other ends that and holds
+// the new ones (REPLACE_START / REPLACE_END in Logic_Code_Injection.py). One
+// without the other breaks the file.
+const REPLACE_START = "#if 0 /* original, replaced for the test build";
+function otherHalf(hook: InjectionHook, all: InjectionHook[]): InjectionHook | null {
+  const file = all.filter((h) => h.src_file_path === hook.src_file_path).sort((a, b) => a.id - b.id);
+  const at = file.findIndex((h) => h.id === hook.id);
+  const next = file[at + 1];
+  if (hook.injected_code.startsWith(REPLACE_START)) return next?.injected_code.startsWith("#endif") ? next : null;
+  const before = file[at - 1];
+  return hook.injected_code.startsWith("#endif") && before?.injected_code.startsWith(REPLACE_START) ? before : null;
+}
+
+function hookLabel(hook: InjectionHook, all: InjectionHook[]): string {
+  const lines = (hook.injected_code || "").split("\n");
+  if (!otherHalf(hook, all)) return lines[0] || "—";
+  if (hook.injected_code.startsWith(REPLACE_START)) return "Original lines off";
+  return lines.length > 1 ? `Replaced by: ${lines[1].trim()}` : "End of removed lines";
+}
 
 // ---------------------------------------------------------------------------
 // File tree (issue 4) — a collapsible VS Code-style tree of rel-paths.
@@ -318,9 +341,16 @@ interface Preview {
 // decoration / shift overlays.
 function buildPreview(content: string, hooks: InjectionHook[]): Preview {
   const lines = content.split("\n");
+  const rank = (h: InjectionHook) =>
+    !otherHalf(h, hooks) ? 1 : h.injected_code.startsWith(REPLACE_START) ? 2 : 0;
   const resolved = hooks
     .filter((h) => h.resolved_index != null)
-    .sort((a, b) => (a.resolved_index as number) - (b.resolved_index as number));
+    // At one place: the end of a replacement, other hooks, the start of one, as
+    // apply_injections builds it.
+    .sort(
+      (a, b) =>
+        (a.resolved_index as number) - (b.resolved_index as number) || rank(a) - rank(b) || a.id - b.id,
+    );
 
   const byIndex = new Map<number, InjectionHook[]>();
   for (const h of resolved) {
@@ -451,6 +481,7 @@ export function TestCodeInjection({
   const pendingSettings = useRef<Partial<BuildSettings>>({});
   const settingsTimer = useRef<number | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [hookImportOpen, setHookImportOpen] = useState(false);
   const [importing, setImporting] = useState<{
     folder: string;
     dest: string;
@@ -1108,8 +1139,11 @@ export function TestCodeInjection({
   }
 
   async function deleteHook(id: number) {
+    const hook = hooks.find((h) => h.id === id);
+    const other = hook && otherHalf(hook, hooks);
     try {
       await api.del(`/injection/injections/${id}`);
+      if (other) await api.del(`/injection/injections/${other.id}`);
       if (activeProject != null) await loadHooks(activeProject);
       if (selectedHook === id) setSelectedHook(null);
     } catch (e) {
@@ -1419,6 +1453,14 @@ export function TestCodeInjection({
             </span>
             <button
               className="tci-icon-btn"
+              title="Take hooks from a copy of the project that already has the test code in it"
+              disabled={!canEdit || activeProject == null}
+              onClick={() => setHookImportOpen(true)}
+            >
+              ⇄
+            </button>
+            <button
+              className="tci-icon-btn"
               title="Import .c/.h helpers"
               disabled={!canEdit || activeProject == null}
               onClick={() => setImportOpen(true)}
@@ -1430,6 +1472,11 @@ export function TestCodeInjection({
             {changes.length === 0 && (
               <div className="tci-empty">
                 Nothing changed yet. Open a file and click “Change file”, or add a hook.
+                {canEdit && activeProject != null && (
+                  <button className="tci-mini-btn hook-import-open" onClick={() => setHookImportOpen(true)}>
+                    Test code already integrated?
+                  </button>
+                )}
               </div>
             )}
             {changes.map((c) => {
@@ -1574,19 +1621,11 @@ export function TestCodeInjection({
                   This file is added by the test project: there is no original to compare with.
                 </div>
               ) : (
-                <DiffEditor
+                <TextDiff
                   language={languageOf(activeTabObj.relPath)}
                   theme={theme}
                   original={compare.original}
                   modified={editorValue}
-                  options={{
-                    readOnly: true,
-                    renderSideBySide: true,
-                    minimap: { enabled: false },
-                    fontSize: 12,
-                    automaticLayout: true,
-                    scrollBeyondLastLine: false,
-                  }}
                 />
               )
             ) : activeTabObj ? (
@@ -1661,11 +1700,23 @@ export function TestCodeInjection({
                           {badge.text}
                         </span>
                         <code className="tci-hook-snip">
-                          {(h.injected_code || "").split("\n")[0] || "—"}
+                          {hookLabel(h, hooks)}
                         </code>
                       </div>
+                      {h.reason && (
+                        <div className="tci-hook-why">
+                          {h.reason === "changed"
+                            ? "This release has other code where these lines were. Import the integrated sources again, or delete this."
+                            : h.reason === "inside"
+                              ? "This place is in the middle of lines that are switched off."
+                              : h.reason === "unsure"
+                                ? "It isn't certain that these are the right lines in this release, so nothing is replaced."
+                                : "One end of these replaced lines has no place in this release."}
+                        </div>
+                      )}
                       <div className="tci-hook-ctl">
-                        {conflict ? (
+                        {/* The halves of a replacement only fit where they are. */}
+                        {otherHalf(h, hooks) ? null : conflict ? (
                           <button
                             className="tci-mini-btn"
                             disabled={!canEdit}
@@ -1705,6 +1756,11 @@ export function TestCodeInjection({
                         )}
                         <button
                           className="tci-mini-btn danger"
+                          title={
+                            otherHalf(h, hooks)
+                              ? "Removes this replacement: both of its hooks"
+                              : undefined
+                          }
                           disabled={!canEdit}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1931,6 +1987,26 @@ export function TestCodeInjection({
             </div>
           </div>
         </div>
+      )}
+      {hookImportOpen && activeProject != null && (
+        <HookImport
+          projectId={activeProject}
+          theme={theme}
+          onClose={() => setHookImportOpen(false)}
+          unsaved={Object.keys(drafts).filter((k) => k.startsWith("test:")).map((k) => k.slice(5))}
+          onImported={(message, paths) => {
+            setHookImportOpen(false);
+            toast(message);
+            // Files of this and the last import may be gone or different now.
+            const gone = new Set(paths.map((p) => `test:${p}`));
+            setTabs((prev) => prev.filter((t) => !gone.has(t.key)));
+            if (activeTab && gone.has(activeTab)) setActiveTab(null);
+            setDrafts((d) => Object.fromEntries(Object.entries(d).filter(([k]) => !gone.has(k))));
+            loadProjectFiles(activeProject);
+            loadHooks(activeProject);
+            loadProjects();
+          }}
+        />
       )}
       {confirmNode}
     </div>

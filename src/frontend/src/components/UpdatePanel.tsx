@@ -15,6 +15,8 @@ import { useConfirm } from "./ConfirmDialog";
 const JOB_NAMES: Record<string, string> = {
   test_build_run: "a test build run",
   generate_tests: "AI test generation",
+  ai_queue: "the overnight queue",
+  summarize_changes: "an AI change log",
   build_mind_map: "a mind map build",
   build_code_map: "a code map build",
   parse_elf: "an ELF parse",

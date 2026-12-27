@@ -269,7 +269,7 @@ def test_project_map_lives_in_the_release_code_map(tmp_path):
 
 
 def test_ports_come_from_the_rows_matched_symbols(tmp_path):
-    from backend.handlers import _extract_ports
+    from Application_Logic.Logic_Project_Map import extract_ports
     from Tests.test_helpers import make_project_db
     layout = [("Input Port", "Port Search", True), ("Input Port (Match)", "Static Text", True),
               ("Mapped Func", "Function Search", True), ("Mapped Func (Match)", "Static Text", True),
@@ -287,7 +287,7 @@ def test_ports_come_from_the_rows_matched_symbols(tmp_path):
              "Input Port (Match)": {"text": "", "widget_text": "Mode_Get (95%)"}},
         ]}], releases=[{"name": "R1"}])
     mid = db.get_all_models()[0]["id"]
-    ports = _extract_ports(db, db.load_column_layout(), mid)
+    ports = extract_ports(db, db.load_column_layout(), mid)
     assert ports[0] == {"name": "p_speed", "operation": "", "function": "Spd_Read",
                         "variable": "g_speed", "direction": "required"}
     assert ports[1]["function"] == "Mode_Get"
