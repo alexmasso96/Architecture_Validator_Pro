@@ -1887,8 +1887,38 @@ class VLLMProvider(SelfHostedProvider):
             body["tools"] = tools_param
         return self.base_url() + "/v1/chat/completions", self._headers(), body
 
-    # Same wire format as OpenAI for responses and tool calls.
-    parse_response = OpenAIProvider.parse_response
+    def parse_response(self, data):
+        """A server started without --reasoning-parser sends the model's thinking
+        in the answer. It isn't part of it, and a lookup the model only thought
+        about must not run. The opening tag can be missing: it is often part of
+        the prompt."""
+        text = OpenAIProvider.parse_response(self, data)
+        head, closed, answer = text.partition("</think>")
+        if closed and (head.lstrip().startswith("<think>") or "<think>" not in head):
+            return answer.lstrip()
+        return text
+
+    # --- what an imported file says about the models (Logic_AI_CLI_File) ---
+    def _limits(self, model: str) -> Dict:
+        known = self.endpoint().get("models")
+        entry = known.get(model) if isinstance(known, dict) else None
+        return entry if isinstance(entry, dict) else {}
+
+    def supports_tools_for(self, model: str) -> bool:
+        return self.SUPPORTS_TOOLS and self._limits(model).get("tools") is not False
+
+    def efforts_for(self, model: str) -> List[str]:
+        return list(self._limits(model).get("efforts") or [])
+
+    def apply_options(self, body, model, options):
+        effort = _effort(options)
+        if effort and effort in self.efforts_for(model):
+            body["reasoning_effort"] = effort
+        cap = _max_output(options)
+        if cap:
+            body["max_tokens"] = min(cap, self._limits(model).get("max_output_tokens") or cap)
+
+    # Same wire format as OpenAI for tool calls.
     build_tools_param = OpenAIProvider.build_tools_param
     parse_tool_calls = OpenAIProvider.parse_tool_calls
     capture_assistant_turn = OpenAIProvider.capture_assistant_turn
@@ -1904,8 +1934,14 @@ class VLLMProvider(SelfHostedProvider):
         for m in (data or {}).get("data", []) or []:
             mid = (m or {}).get("id")
             if mid:
-                out.append({"id": mid, "name": mid,
-                            "context_tokens": int(m.get("max_model_len") or 0)})
+                known = self._limits(mid)
+                entry = {"id": mid, "name": known.get("name") or mid,
+                         # What the server runs with counts, not what a file says.
+                         "context_tokens": int(m.get("max_model_len") or 0)
+                         or known.get("context_tokens") or 0}
+                if known.get("max_output_tokens"):
+                    entry["max_output_tokens"] = known["max_output_tokens"]
+                out.append(entry)
         return out
 
 

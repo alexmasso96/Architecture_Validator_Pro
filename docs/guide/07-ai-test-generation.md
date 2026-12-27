@@ -21,7 +21,7 @@ AI keys and self-hosted endpoints are linked once per machine in **Preferences �
 | **OpenAI** | An API key from platform.openai.com | Direct. |
 | **Google Gemini** | An API key from aistudio.google.com | Direct. |
 | **Ollama** (self-hosted) | An Ollama server, on this machine or the network | Enter its base URL (default `http://localhost:11434`). Models are listed live from the server. The context size set on the server for each model is used; enter one under **Context** to use that size for every model instead. |
-| **vLLM** (self-hosted) | A vLLM OpenAI-compatible server | Enter its base URL (default `http://localhost:8000`) and, only if the server was started with `--api-key`, the key. Models and their context lengths come from the server. |
+| **vLLM** (self-hosted) | A vLLM OpenAI-compatible server | Enter its base URL (default `http://localhost:8000`) and, only if the server was started with `--api-key`, the key. Models and their context lengths come from the server. If you have the .json file that Copilot CLI uses for your own model servers, **Import Copilot CLI file…** fills in the address, tool calling and effort levels. A key in the file isn't imported; enter it by hand. |
 
 > **Self-hosted servers keep your source in-house.** With Ollama or vLLM, prompts — including source code and the mind map — go only to the server you configure, never to a cloud service. **Save & test** checks the connection and lists the available models.
 >

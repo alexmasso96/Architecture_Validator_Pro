@@ -51,9 +51,12 @@ def target_tools() -> List[Tool]:
              "target and memory access.", _obj({})),
         Tool("target_reset", "Reset the target (CPU reset; the program starts again).",
              _obj({})),
-        Tool("target_set_breakpoint", "Set a breakpoint on a function, or on file + line "
-             "(e.g. location 'speed.c', line 123).",
-             _obj({"location": s, "line": i}, ["location"])),
+        Tool("target_set_breakpoint", "Set a breakpoint: on a function (location "
+             "'Speed_Main'), on file + line (location 'speed.c', line 123), or on the one "
+             "line of a function that contains a text (location 'Speed_Main', text "
+             "'if (a == B)'). Only lines with code can stop the target; an error names "
+             "the nearest ones.",
+             _obj({"location": s, "line": i, "text": s}, ["location"])),
         Tool("target_set_data_breakpoint", "Stop when a variable is accessed: access "
              "'write' (default), 'read' or 'any'. Run, then read the call stack to see "
              "who accessed it. The probe has only a few of these; clear them when done.",
@@ -137,7 +140,13 @@ the port or function under test, not the one the call happens to pass through.
 Write one test per behaviour; when asked to test a whole model, save each test
 into that model's suite.
 
-The runner resets the target before every test; a script doesn't call reset.
+Where to stop: a line has to have code (not a declaration, comment or #if). Prefer a
+function with the line's text over file + line: line numbers change with every edit.
+Give the line as it is in the source; the text must fit only one line of the function.
+
+The runner resets the target before every test; a script doesn't call reset. The
+start-up code sets the variables to their initial values, so let the target run
+first (target.wait(1)) and write variables after that.
 Never leave the target running without a timeout. Don't guess values: read them.
 Base your answer on what the ECU actually did and say what you observed.
 
@@ -212,7 +221,8 @@ class LimitedTarget:
             if self._backend.wait_until_stopped(max(0.0, min(self._SLICE, left))):
                 return True
             self._check()
-            if left <= self._SLICE:
+            # The simulator has no clock: waiting again changes nothing.
+            if left <= self._SLICE or self._backend.kind == "simulator":
                 return False
 
     def __getattr__(self, name):
@@ -259,6 +269,11 @@ class TargetToolExecutor:
 
     def execute(self, name: str, args: dict) -> str:
         args = args or {}
+        if name.startswith("target_") and name not in TARGET_TOOL_NAMES:
+            # target.wait() exists in scripts, so models look for it here too.
+            return (f"ERROR: There is no tool named {name}. To let the target run for a while, call "
+                    "target_run_until_stop with timeout_s. Target tools: "
+                    + ", ".join(n for n in TARGET_TOOL_NAMES if n.startswith("target_")) + ".")
         if name not in TARGET_TOOL_NAMES:
             if self.base is None:
                 return "ERROR: no code tools in this chat."
@@ -287,10 +302,12 @@ class TargetToolExecutor:
         return "Target reset; breakpoints cleared."
 
     def _target_set_breakpoint(self, a):
-        line = a.get("line")
-        self._b().set_breakpoint(str(a.get("location", "")),
-                                 int(line) if line not in (None, "") else None)
-        return f"Breakpoint set at {a.get('location')}" + (f":{line}" if line else "") + "."
+        # A model may fill in every field: 0 and "" mean "not given".
+        line, text = a.get("line") or None, a.get("text") or None
+        location = str(a.get("location", ""))
+        at = self._b().set_breakpoint(location, line, text)
+        return (f"Breakpoint set at {at} (in {location})." if at else
+                f"Breakpoint set at {location}" + (f":{line}" if line else "") + ".")
 
     def _target_set_data_breakpoint(self, a):
         variable, access = str(a.get("variable", "")), str(a.get("access") or "write")

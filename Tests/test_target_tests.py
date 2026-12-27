@@ -2,6 +2,7 @@
 runner with debug pauses, the approval rules and the API."""
 import os
 import sys
+import re
 import time
 
 import pytest
@@ -864,3 +865,293 @@ def test_the_prompt_says_whether_flashing_is_allowed():
     from Application_Logic import Logic_AI_Target_Tools as at
     assert "Flashing is NOT allowed" in at.system_prompt()
     assert "Flashing is ALLOWED" in at.system_prompt(allow_flash=True)
+
+
+# ----------------------------------------------------------------------
+# Breakpoints by line text, and on lines without code
+# ----------------------------------------------------------------------
+SOURCE = """\
+#include "speed.h"
+
+void Speed_Main(void)
+{
+    /* if (a == B) decides */
+    uint8 x;
+    if (a == B)
+    {
+        done = TRUE;
+    }
+    Com_SendSignal();
+    done = TRUE;
+}
+
+void Speed_Off(void)
+{
+    Com_SendSignal();
+    off = TRUE;
+}
+""".splitlines()
+# line: address of its code (lines that aren't here have none)
+CODE = {3: 0x100, 7: 0x104, 9: 0x108, 11: 0x10C, 12: 0x110, 13: 0x114,
+        15: 0x118, 17: 0x11C, 18: 0x120, 19: 0x124}
+FUNCS = {"Speed_Main": (3, 0x100, 0x18), "Speed_Off": (15, 0x118, 0x10)}
+
+
+def _line_sdk(missing="empty", code=True, sizes=True, regex=True, source=SOURCE, at=CODE,
+              local="src/speed.c", funcs=FUNCS):
+    """An SDK that looks lines up in ``source``; ``at`` has the addresses of the lines
+    with code. missing: how it reports a text that isn't there ("empty" result,
+    "raise", or "wrap" around to the file's start). local: the file name searches
+    give; addresses are known for src/speed.c only."""
+    bps = []
+
+    class Loc:
+        def __init__(self, line, file=local): self.line, self.file = line, file
+        def getFileName(self): return self.file if self.line else ""
+        def getLineNumber(self): return self.line
+
+    class IC:
+        class IConnectDebug:
+            fMonitor = gafExpression = 0
+
+        class CDebugFacade:
+            def __init__(self, _): pass
+            def setBP(self, *args): bps.append(args)
+
+        class CLineDescription:
+            E_RESOURCE_FUNCTION, E_RESOURCE_FILE, E_SEARCH_ANY = 1, 2, 3
+            E_MATCH_PLAIN, E_MATCH_REG_EX = 4, 5
+            def __init__(self, *args): self.args = args
+
+        class CAddressController:
+            def __init__(self, _): pass
+
+            def getSourceLocation(self, d):
+                kind, name, start, search, count, _where, how, text, offset = d.args
+                assert (count, offset) == (0, 0)
+                first = start if kind == 2 else funcs[name][0] + start
+                if not search:
+                    return Loc(first)
+                order = list(range(first, len(source) + 1))
+                if missing == "wrap":
+                    order += range(1, first)
+                for n in order:
+                    if how == 5 and regex and re.fullmatch(text, source[n - 1]):
+                        return Loc(n)
+                    if how == 4 and text in source[n - 1]:
+                        return Loc(n)
+                if missing == "raise":
+                    raise RuntimeError("pattern not found")
+                return Loc(0)
+
+            def getSymbolInfo(self, _flags, name):
+                if name not in funcs:
+                    raise RuntimeError("unknown symbol")
+
+                class Info:
+                    def getAddress(self): return funcs[name][1]
+                    def getSizeMAUs(self): return funcs[name][2] if sizes else 0
+                return Info()
+
+            def getSourceLineAtAddress(self, address):
+                return Loc(next((n for n, a in at.items() if a == address), 0), "src/speed.c")
+
+            if code:
+                def getAddressOfSourceLine(self, file, line):
+                    a = at.get(line, []) if file == "src/speed.c" else []
+                    return a if isinstance(a, list) else [a]
+
+    b = br.WinIdeaBridge(sdk=IC)
+    b.cmgr, b.dbg = object(), IC.CDebugFacade(None)
+    return b, bps
+
+
+@pytest.mark.parametrize("missing", ["empty", "raise", "wrap"])
+def test_winidea_finds_a_line_by_its_text(missing):
+    b, bps = _line_sdk(missing)
+    # The comment with the same text comes first, but has no code.
+    assert b.set_breakpoint("Speed_Main", text="  if (a == B) ") == "src/speed.c:7"
+    assert b.set_breakpoint("Speed_Main", "Com_SendSignal();") == "src/speed.c:11"
+    assert b.set_breakpoint("Speed_Off", "Com_SendSignal();") == "src/speed.c:17"
+    assert b.set_breakpoint("src/speed.c", text="off = TRUE") == "src/speed.c:18"
+    assert bps == [(7, "src/speed.c"), (11, "src/speed.c"), (17, "src/speed.c"), (18, "src/speed.c")]
+
+
+@pytest.mark.parametrize("missing", ["empty", "raise", "wrap"])
+def test_a_text_must_fit_one_line_with_code(missing):
+    b, bps = _line_sdk(missing)
+    for where, text, says in [("Speed_Main", "done = TRUE", "2 lines in Speed_Main: 9, 12"),
+                              ("Speed_Main", "uint8 x", "speed.c:6 has no code.*3, 7"),
+                              ("Speed_Main", "off = TRUE", "No line with code"),
+                              ("src/speed.c", "Com_SendSignal", "11, 17"),
+                              ("Speed_Main", "not there", "not there"),
+                              ("Nope", "x", "Nope")]:
+        with pytest.raises(br.TargetError, match=says):
+            b.set_breakpoint(where, text=text)
+    assert bps == []
+
+
+def test_a_line_without_code_names_the_nearest():
+    b, bps = _line_sdk()
+    with pytest.raises(br.TargetError, match=r"no code.*: 3, 7"):
+        b.set_breakpoint("src/speed.c", 5)
+    b.set_breakpoint("src/speed.c", 7)
+    # A file winIDEA doesn't know under this name can't be checked, so it decides.
+    b.set_breakpoint("speed_other.c", 5)
+    b.set_breakpoint("Speed_Main")
+    assert bps == [(7, "src/speed.c"), (5, "speed_other.c"), ("Speed_Main",)]
+
+
+def test_a_place_that_cannot_be_confirmed_is_refused():
+    b, bps = _line_sdk(code=False)                # no addresses of lines
+    for text in ("Com_SendSignal", "if (a == B)", "off = TRUE"):
+        with pytest.raises(br.TargetError):
+            b.set_breakpoint("Speed_Main", text)
+    b, bps = _line_sdk(regex=False)               # no end of the function
+    with pytest.raises(br.TargetError, match="can't tell where Speed_Main ends"):
+        b.set_breakpoint("Speed_Main", "if (a == B)")
+    assert bps == []
+    b, bps = _line_sdk(code=False)
+    b.set_breakpoint("src/speed.c", 5)            # the user's own line: winIDEA decides
+    assert bps == [(5, "src/speed.c")]
+    b, bps = _line_sdk()
+    del b.ic.CLineDescription
+    with pytest.raises(br.TargetError, match="can't do that"):
+        b.set_breakpoint("Speed_Main", "if (a == B)")
+
+
+def test_the_closing_brace_ends_the_function():
+    b, bps = _line_sdk(sizes=False)
+    assert b.set_breakpoint("Speed_Main", "Com_SendSignal();") == "src/speed.c:11"
+    for text, says in (("off = TRUE", "No line with code"), ("done = TRUE", "9, 12")):
+        with pytest.raises(br.TargetError, match=says):
+            b.set_breakpoint("Speed_Main", text)
+
+
+def test_optimised_code():
+    # Speed_Off is inlined into Speed_Main; line 9 has its only code elsewhere.
+    b, bps = _line_sdk(at={**CODE, 9: 0x900, 17: [0x11C, 0x10D], 18: [0x120, 0x10E]})
+    assert b.set_breakpoint("Speed_Main", "Com_SendSignal();") == "src/speed.c:11"
+    with pytest.raises(br.TargetError, match="No line with code"):
+        b.set_breakpoint("Speed_Main", "off = TRUE")
+    with pytest.raises(br.TargetError, match="9, 12"):
+        b.set_breakpoint("Speed_Main", "done = TRUE")
+
+
+def test_short_functions_and_tables():
+    source = ["void Speed_Main(void) { x = 1; }", "void Speed_Off(void)", "{", "    off = 1;",
+              "    static const uint8 t[] = {", "        1", "};", "    off = 1;", "    y = 2;", "}"]
+    b, bps = _line_sdk(source=source, at={1: 0x100, 2: 0x118, 4: 0x11C, 8: 0x120, 9: 0x124, 10: 0x126},
+                       funcs={"Speed_Main": (1, 0x100, 0x18), "Speed_Off": (2, 0x118, 0x10)})
+    assert b.set_breakpoint("Speed_Main", "x = 1;") == "src/speed.c:1"
+    assert b.set_breakpoint("Speed_Off", "y = 2;") == "src/speed.c:9"
+    for where, text, says in (("Speed_Main", "y = 2;", "No line"), ("Speed_Off", "off = 1;", "4, 8")):
+        with pytest.raises(br.TargetError, match=says):
+            b.set_breakpoint(where, text)
+
+
+def test_a_far_line_does_not_make_the_file_unknown():
+    b, bps = _line_sdk(at={**CODE, 700: 0x900})
+    b.set_breakpoint("src/speed.c", 400)           # too far from any code to tell
+    with pytest.raises(br.TargetError, match="no code"):
+        b.set_breakpoint("src/speed.c", 5)
+
+
+def test_the_programs_name_of_the_file_is_used():
+    b, bps = _line_sdk(local="C:/work/Speed.c")
+    assert b.set_breakpoint("Speed_Main", "Com_SendSignal();") == "src/speed.c:11"
+    assert b.set_breakpoint("src/speed.c", text="off = TRUE") == "src/speed.c:18"
+    b, bps = _line_sdk(local="C:/work/other.c")
+    with pytest.raises(br.TargetError, match="no code for a file of that name"):
+        b.set_breakpoint("Speed_Main", "Com_SendSignal();")
+    assert bps == []
+
+
+def test_a_text_on_very_many_lines_is_refused():
+    source = ["void Speed_Main(void)", "x = 1;"] + ["/* x = 1; */"] * 60 + ["x = 1;", "}"]
+    b, bps = _line_sdk(source=source, at={1: 0x90, 2: 0x100, 63: 0x104})
+    with pytest.raises(br.TargetError, match="more than 50 lines"):
+        b.set_breakpoint("src/speed.c", text="x = 1;")
+    # A long stretch without code doesn't hide that the file is known.
+    with pytest.raises(br.TargetError, match="no code"):
+        b.set_breakpoint("src/speed.c", 32)
+    assert bps == []
+
+
+def test_file_and_function_names():
+    b, bps = _line_sdk()
+    for args in (("startup.850", 42), ("a.tpp", 4), ("odd.ext", 4), ('"src/speed.c"#Speed_Main',)):
+        b.set_breakpoint(*args)
+    assert bps == [(42, "startup.850"), (4, "a.tpp"), (4, "odd.ext"), ('"src/speed.c"#Speed_Main',)]
+
+
+@pytest.mark.parametrize("args", [("speed.c",), ("Speed_Main", 5), ("speed.c", 5, "x"),
+                                  ("Speed_Main", "a", "b"), ("Speed_Main", None, " "),
+                                  ("Speed_Main", None, "a\nb")])
+def test_unclear_places_are_refused(args):
+    for b in (_line_sdk()[0], sim()):
+        with pytest.raises(br.TargetError):
+            b.set_breakpoint(*args)
+
+
+def test_a_script_breaks_on_line_text():
+    code = GOOD.replace('target.break_at("speed.c", 123)',
+                        'target.break_at("Speed_Main", text="if (a == 5)")')
+    assert code != GOOD and tt.validate(code) == []
+    r = tt.execute(code, sim())
+    assert r["verdict"] == tt.VERDICT_PASSED, r["message"]
+    step = next(s for s in r["steps"] if s["call"] == "target.break_at")
+    assert step["args"] == ["Speed_Main", "if (a == 5)"] and step["result"] == "speed.c:123"
+    assert "Speed_Main" in tt.referenced_functions(code)
+
+    for place, ok in [('"Com_SendSignal", text="nope"', None),
+                      ('"Speed_Main", text="Com_SendSignal"', True),
+                      ('"Speed_Main", "speed_out ="', False)]:
+        r = tt.execute("from target_tests import test, target, expect\n\n@test(id='T')\n"
+                       f"def t():\n    expect.not_reached({place})\n", sim())
+        assert r["verdict"] == {None: tt.VERDICT_ERROR, True: tt.VERDICT_PASSED,
+                                False: tt.VERDICT_FAILED}[ok], (place, r["message"])
+
+
+def _run(*body, a=0):
+    b = br.SimulatedTarget({**br.DEMO_PROGRAM, "variables": {"a": a, "speed_out": 0}})
+    b.connect()
+    return tt.execute("from target_tests import test, target, expect\n\n@test(id='T')\ndef t():\n"
+                      + "".join(f"    {ln}\n" for ln in body), b)
+
+
+def test_not_reached_is_not_disturbed_by_other_breakpoints():
+    for place in ('"Com_SendSignal"', '"Speed_Main", text="Com_SendSignal"', '"speed.c", 124'):
+        for a, verdict in ((0, tt.VERDICT_PASSED), (5, tt.VERDICT_FAILED)):
+            for first in ('target.break_at("Os_Task10ms")', "x = 1"):
+                r = _run(first, f"expect.not_reached({place}, timeout_s=0.2)", a=a)
+                assert r["verdict"] == verdict, (place, a, first, r["message"])
+    # The others are back afterwards, also when the place is refused.
+    r = _run('target.break_at("Speed_Main")', 'expect.not_reached("Com_SendSignal", timeout_s=0.2)',
+             "target.run_until_stop()", 'expect.stopped_at("Speed_Main")')
+    assert r["verdict"] == tt.VERDICT_PASSED, r["message"]
+    r = _run('expect.not_reached("speed.c", 124, timeout_s=0.2)',
+             'expect.not_reached("speed.c", 126, timeout_s=0.2)')
+    assert [e["ok"] for e in r["expectations"]] == [True, False]
+
+
+def test_a_refused_place_names_its_own_line():
+    r = _run('target.break_at("Speed_Main")', "x = 1", 'expect.not_reached("Speed_Main", text="nope")')
+    assert r["verdict"] == tt.VERDICT_ERROR and r["message"].startswith("line 7:")
+    assert _run('expect.not_reached("Speed.c", 120, timeout_s=0.2)')["verdict"] == tt.VERDICT_FAILED
+    assert _run('expect.not_reached("spede.c", 120, timeout_s=0.2)')["verdict"] == tt.VERDICT_ERROR
+
+
+def test_ai_is_told_how_to_wait():
+    ex, _b, _log = _ai()
+    assert "target_run_until_stop" in ex.execute("target_wait", {"seconds": 1})
+
+
+def test_ai_sets_breakpoints_by_text():
+    ex, b, _log = _ai()
+    # Some models fill in every field.
+    assert "speed.c:123" in ex.execute("target_set_breakpoint", {
+        "location": "Speed_Main", "line": 0, "text": "if (a == 5)"})
+    assert b.breakpoints == [("speed.c", 123)]
+    assert "123, 126" not in ex.execute("target_set_breakpoint", {"location": "speed.c", "line": 126, "text": ""})
+    assert "nearest" in ex.execute("target_set_breakpoint", {"location": "speed.c", "line": 122})

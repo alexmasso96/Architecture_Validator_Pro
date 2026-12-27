@@ -56,9 +56,9 @@ def tt_0042():
 
 | `target.` | What it does |
 |---|---|
-| `break_at(location, line=None)` | Sets a breakpoint on a function, or on a file and line. |
+| `break_at(location, line=None, text=None)` | Sets a breakpoint. See [Where a test can stop](#where-a-test-can-stop). |
 | `run_until_stop(timeout_s=2)` | Runs until a breakpoint stops the target. Returns `False` on a timeout and stops the target. |
-| `run_to(location, line=None, timeout_s=2)` | `break_at` followed by `run_until_stop`. |
+| `run_to(location, line=None, timeout_s=2, text=None)` | `break_at` followed by `run_until_stop`. |
 | `step(kind="over")` | Steps `over`, `into` or `out`. |
 | `break_on_write(variable)`, `break_on_read(variable)`, `break_on_access(variable)` | Stops when the variable is written, read or either. Use it to test a variable port: run, then check who accessed it. The probe has only a few of these. |
 | `read(expr, frame=0)` / `write(expr, value)` | Reads or writes a variable. `frame=1` reads the caller's locals and arguments, `frame=2` its caller's. |
@@ -73,12 +73,24 @@ def tt_0042():
 | `stopped_at(function)` | The target is stopped in this function. |
 | `call_stack(frames, exact=False)` | These frames appear in this order. With `exact=True`, nothing else appears. |
 | `value(expr, condition)` | The value matches the condition, for example `5`, `"> 0"` or `"!= 0x10"`. |
-| `not_reached(location, line=None, timeout_s=2)` | Running doesn't stop there within the timeout. |
+| `not_reached(location, line=None, timeout_s=2, text=None)` | Running for that time doesn't stop there. The script's other breakpoints are off during that time. |
 | `true(condition, message="")` | A condition you compute in the script is true. |
 
 A failed expectation doesn't stop the test, so you see every result. A test passes when all its expectations pass. A test with no expectations fails.
 
 Scripts may only use this API, plain values, and simple `if` and `for` statements. Imports, file access and `while` loops aren't allowed. The editor marks any line that breaks these rules, and a test with such a line can't run or be approved.
+
+### Where a test can stop
+
+| Breakpoint | Script |
+|---|---|
+| On a function | `target.break_at("Speed_Main")` |
+| On a file and line | `target.break_at("speed.c", 123)` |
+| On a line of a function, by its text | `target.break_at("Speed_Main", text="if (a == B)")` |
+
+With a text, winIDEA looks for the line in the source it debugs, so the breakpoint stays right when line numbers change. The text can be the whole line or a part of it, and it must fit only one line with code in that function. If it fits several, the error lists them, so you can give more of the text or use the file and line. If winIDEA can't confirm the line, the test stops with an error instead of guessing.
+
+Only lines with code can stop the target. Comments, declarations and code the compiler removed can't. If you pick such a line, the test stops with an error that names the nearest lines with code. If winIDEA doesn't know a file under the name you gave, the app can't check the line and leaves it to winIDEA.
 
 ## Approval
 

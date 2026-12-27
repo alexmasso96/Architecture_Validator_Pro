@@ -609,6 +609,17 @@ export interface SelfHostedEndpoint {
   has_api_key: boolean;
 }
 
+// One model server in a Copilot CLI file (POST /api/ai/cli-file).
+export interface CLIFileServer {
+  name: string;
+  base_url: string;
+  models: Record<string, Record<string, unknown>>;
+  supports_tools: boolean;
+  has_key: boolean;
+  /** Why the app can't use it, or null. */
+  problem: string | null;
+}
+
 export interface AIProvider {
   id: string;
   label: string;

@@ -33,6 +33,17 @@ This beta fixes problems found while using beta.2, and reworks how the AI looks 
 - **Stop takes effect at once,** also while the model is loading or reading, and ends the generation on an Ollama server.
 - **Fixed: with Claude models on Copilot, the agent could stop after "Let me look…".** Not yet tried with a real Copilot account.
 
+## 🔌 Your company's own model from the Copilot CLI file (new)
+- **Preferences → AI Settings → vLLM → Import Copilot CLI file…** takes the address, the tool calling and the effort levels from the .json file that Copilot CLI uses for your own model servers. Keys in the file aren't imported.
+- **vLLM models can have an effort level** in AI Chat, when the imported file lists them. **Max output** now works for vLLM too.
+- **Fixed: a model's thinking could end up in the answer,** or start lookups it only thought about, when the vLLM server doesn't separate the thinking itself.
+
+## 🎯 Target Tests: breakpoints where you mean them
+- **Breakpoints by function and line text:** `target.break_at("Speed_Main", text="if (a == B)")`. winIDEA finds the line in the source it debugs, so the test still fits when line numbers change. The AI uses this too.
+- **Fixed: `not_reached` could pass too early** when another breakpoint of the script stopped the target first. It now runs for the whole time.
+- **A line without code is reported,** with the nearest lines that have code, instead of leaving it open where the target stops.
+- Not yet tried with a real winIDEA.
+
 ## 🧪 AI Generation reads the code
 - **The AI now looks up the code for each test case,** with the same tools as AI Chat. Before, it was given the first 12,000 characters of the files that shared most words with the test cases, which in a project with generated RTE files was often only generated code.
 - **The code mind map is now really used.** It was shown in the view, but never sent to the AI.

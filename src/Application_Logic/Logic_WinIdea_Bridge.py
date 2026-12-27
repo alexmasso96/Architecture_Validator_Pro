@@ -53,8 +53,9 @@ class TargetUnavailable(TargetError):
 class TargetBackend:
     """What a test, a debug session and the AI may do with a target.
 
-    Locations are a function name, or a file plus a line. Call stacks are
-    outermost first: ``["main", "Os_Task10ms", "Speed_Main"]``.
+    Locations are a function name, a file plus a line, or a function (or file)
+    plus the text of one of its lines. Call stacks are outermost first:
+    ``["main", "Os_Task10ms", "Speed_Main"]``.
     """
 
     kind = "abstract"
@@ -74,7 +75,11 @@ class TargetBackend:
     def reset(self) -> None:
         raise NotImplementedError
 
-    def set_breakpoint(self, location: str, line: Optional[int] = None) -> None:
+    def set_breakpoint(self, location: str, line=None,
+                       text: Optional[str] = None) -> Optional[str]:
+        """``text``: part of a source line in the function or file ``location``.
+        It has to fit exactly one line with code; that line comes back as
+        "file:line". ``line`` may hold the text too."""
         raise NotImplementedError
 
     def clear_breakpoints(self) -> None:
@@ -254,6 +259,66 @@ def load_sdk(winidea_dir: str = "", importer: Callable = importlib.import_module
         + ". " + " | ".join(errors))
 
 
+_FILE_RE = re.compile(r"[/\\]|\.(c|h|cc|cpp|cxx|hh|hpp|hxx|tpp|ipp|inl|inc|s|si|asm|arm|src|"
+                      r"800|850)$", re.I)
+
+
+def is_file(location: str) -> bool:
+    """Whether a location names a source file (else: a function, which may be
+    qualified with its file: ``"speed.c"#Speed_Main``)."""
+    return "#" not in location and _FILE_RE.search(location) is not None
+
+
+def _base(path: str) -> str:
+    return re.split(r"[/\\]", path)[-1].lower()
+
+
+def split_location(location, line=None, text=None) -> tuple:
+    """(location, line number or None, text or None). A script may give the text
+    where the line number goes."""
+    location = str(location).strip()
+    if isinstance(line, str):
+        if line.strip().isdecimal():
+            line = int(line)
+        elif line.strip():
+            if text:
+                raise TargetError("Give a line number or the line's text, not two texts.")
+            line, text = None, line
+        else:
+            line = None
+    if text is not None:
+        text = str(text).strip()
+        if not text:
+            raise TargetError("The text to look for is empty.")
+        if "\n" in text:
+            raise TargetError("The text has to be on one source line.")
+        if line is not None:
+            raise TargetError("Give a line number or the line's text, not both.")
+    if line is None and text is None and is_file(location):
+        raise TargetError(f"'{location}' is a file: give a line number or the line's text too.")
+    if line is not None:
+        line = int(line)
+        if not is_file(location) and ("." not in location or "#" in location):
+            raise TargetError(f"A line number needs a source file, but '{location}' is a function. "
+                              "Give the file, or the function with the line's text.")
+    return location, line, text
+
+
+def not_one_line(text: str, where: str, lines: List[int]) -> TargetError:
+    if not lines:
+        return TargetError(f"No line with code in {where} contains '{text}'. Lines without code, "
+                           "such as comments, declarations and code the compiler removed, can't "
+                           "stop the target.")
+    return TargetError(f"'{text}' is on {len(lines)} lines in {where}: "
+                       f"{', '.join(map(str, lines))}. Give more of the line's text, or the file "
+                       "and the line number.")
+
+
+def no_code_there(file: str, line: int, near: List[int]) -> TargetError:
+    return TargetError(f"{file}:{line} has no code, so the target can't stop there. "
+                       f"The nearest lines with code: {', '.join(map(str, near))}.")
+
+
 def _first(obj, names, *args):
     """Call the first method of ``names`` that ``obj`` has."""
     for n in names:
@@ -287,6 +352,7 @@ class WinIdeaBridge(TargetBackend):
         self.bpc = None
         self.data = None
         self._data_bps = False
+        self._unknown_files = set()        # winIDEA has no code for these names
 
     # -- connection -------------------------------------------------------
     def connect(self) -> None:
@@ -403,11 +469,155 @@ class WinIdeaBridge(TargetBackend):
     def reset(self) -> None:
         self._call("Reset", self.dbg.reset)
 
-    def set_breakpoint(self, location: str, line: Optional[int] = None) -> None:
+    def set_breakpoint(self, location: str, line=None,
+                       text: Optional[str] = None) -> Optional[str]:
+        self._require()
+        location, line, text = split_location(location, line, text)
+        if text is not None:
+            file, line = self._find_line(location, text)
+            self._call(f"Breakpoint at {file}:{line}", self.dbg.setBP, line, file)
+            return f"{file}:{line}"
         if line is None:
             self._call(f"Breakpoint at {location}", self.dbg.setBP, location)
+            return None
+        near = self._lines_near(location, line)
+        if near and line not in near:
+            raise no_code_there(location, line, near)
+        self._call(f"Breakpoint at {location}:{line}", self.dbg.setBP, line, location)
+        return None
+
+    # Only lines that have code can stop the target. How far around such a line to
+    # look for some to name, how far to find out whether winIDEA knows the file at
+    # all, and how many lines a text may be on.
+    NEAR = 10
+    FAR = 200
+    MAX_SAME = 50
+
+    def _code_at(self, ctl, file: str, line: int) -> Optional[List[int]]:
+        """The addresses of a source line's code: [] for a line without code (or
+        a file winIDEA doesn't know), None when this SDK can't tell."""
+        try:
+            return [int(a) for a in ctl.getAddressOfSourceLine(file, int(line))]
+        except Exception as e:  # noqa: BLE001 — the caller decides what that means
+            self.log.error(f"Addresses of {file}:{line}", e)
+            return None
+
+    def _lines_near(self, file: str, line: int) -> List[int]:
+        """[line] when it has code, else the nearest lines that have. Empty when
+        winIDEA can't say: the breakpoint is then set unchecked."""
+        ctl = _safe(lambda: self.ic.CAddressController(self.cmgr), None)
+        found = self._code_at(ctl, file, line) if ctl is not None else None
+        if found:
+            return [line]
+        if found is None:
+            return []
+        near = []
+        for d in range(1, (self.NEAR if file in self._unknown_files else self.FAR) + 1):
+            near += [n for n in (line - d, line + d) if n > 0 and self._code_at(ctl, file, n)]
+            if len(near) >= 2 or (near and d >= self.NEAR):
+                break
+        if not near:
+            self._unknown_files.add(file)
+        return sorted(near)
+
+    def _function_end(self, ctl, file: str, begin: int, search) -> Optional[int]:
+        """The last line of the function that starts at ``begin``: the first line
+        from the left margin that is a closing brace, or ends in one (a function
+        on one line). The size of the function's code is no substitute: inlined
+        helpers and moved code don't keep to it. ``search(start, pattern)`` gives
+        the line of a match, ``start`` counted from ``begin``."""
+        start = 0
+        for _ in range(self.MAX_SAME):
+            end = _safe(lambda: search(start, r"^\}.*$|^[^\s#/].*\}\s*$"), 0)
+            if end < begin + start:
+                return None
+            # "};" also closes a table inside the function; that has no code.
+            table = _safe(lambda: search(start, r"^\}\s*;.*$"), 0) == end
+            if not table or self._code_at(ctl, file, end):
+                return end
+            start = end + 1 - begin
+        return None
+
+    def _find_line(self, location: str, text: str) -> tuple:
+        """(file, line) of the only line with code that contains ``text``, in a
+        function or a file. winIDEA looks for it (``getSourceLocation``) in the
+        source it debugs, so the line fits the program on the target. A place
+        that can't be confirmed is refused: an unattended test would stop
+        somewhere else, or never, and nobody would notice."""
+        ic = self.ic
+        D = ic.CLineDescription
+        ctl = ic.CAddressController(self.cmgr)
+        in_file = is_file(location)
+        kind = D.E_RESOURCE_FILE if in_file else D.E_RESOURCE_FUNCTION
+
+        def look(start: int, pattern: str = "", how=D.E_MATCH_PLAIN):
+            """(file, line) of the first match from line ``start`` on: 1-based in a
+            file, counted from its first line in a function. Always searches to the
+            end of the file. Without a pattern: line ``start`` itself."""
+            loc = ctl.getSourceLocation(D(kind, location, start, bool(pattern), 0,
+                                          D.E_SEARCH_ANY, how, pattern, 0))
+            return str(loc.getFileName()), int(loc.getLineNumber())
+
+        begin, shift, end, names = 1, 0, None, []
+        if not in_file:
+            own_file, begin = self._call(f"Looking up {location}", look, 0)
+            if begin <= 0:
+                raise TargetError(f"winIDEA doesn't know where {location} is in the source.")
+            shift = begin
+            end = self._function_end(ctl, own_file, begin,
+                                     lambda start, how: look(start, how, D.E_MATCH_REG_EX)[1])
+            if end is None:
+                raise TargetError(f"winIDEA can't tell where {location} ends, so the text can't be "
+                                  "looked for in it. Give the file and the line number.")
+            # The search may name the file differently (a local path) than the
+            # program does; addresses and breakpoints need the program's name.
+            address = _safe(lambda: int(self.symbol_info(location)["address"], 0) & ~1, None)
+            at = _safe(lambda: ctl.getSourceLineAtAddress(address), None) if address else None
+            if at is not None and int(at.getLineNumber()) > 0:
+                names = [n for n in (own_file, str(at.getFileName()))
+                         if _base(n) == _base(own_file)
+                         and self._code_at(ctl, n, int(at.getLineNumber()))]
+
+        hits, empty, start = [], None, begin
+        for _ in range(self.MAX_SAME):
+            try:
+                file, line = look(start - shift, text)
+            except AttributeError:
+                raise
+            except Exception as e:  # noqa: BLE001 — also how "not found" may be reported
+                self.log.error(f"Looking for '{text}' in {location}", e)
+                if start == begin:
+                    raise TargetError(f"winIDEA didn't find '{text}' in {location}: {e}") from e
+                break
+            if line < start or (end is not None and line > end):
+                break                                     # none (0), begun again, or past the end
+            if names:
+                file = names[0]
+            at = self._code_at(ctl, file, line)
+            if in_file and not at and _base(file) == _base(location) \
+                    and self._code_at(ctl, location, line):
+                file, at = location, [0]
+            if at is None:
+                raise TargetError(f"winIDEA can't tell whether {file}:{line} has code. Give the "
+                                  "file and the line number instead of the text.")
+            if at:
+                hits.append((file, line))
+            else:
+                empty = empty or (file, line)
+            start = line + 1
         else:
-            self._call(f"Breakpoint at {location}:{line}", self.dbg.setBP, int(line), location)
+            raise TargetError(f"'{text}' is on more than {self.MAX_SAME} lines in {location}. "
+                              "Give more of the line's text.")
+        if not hits and empty:
+            near = self._lines_near(*empty)
+            if not near:
+                raise TargetError(f"winIDEA found '{text}' at {empty[0]}:{empty[1]}, but it knows no "
+                                  "code for a file of that name. Check the source paths in winIDEA, "
+                                  "or give the file as winIDEA shows it, and the line number.")
+            raise no_code_there(*empty, near)
+        if len(hits) != 1:
+            raise not_one_line(text, location, [n for _f, n in hits])
+        return hits[0]
 
     def clear_breakpoints(self) -> None:
         self._call("Clearing breakpoints",
@@ -494,7 +704,7 @@ class WinIdeaBridge(TargetBackend):
                           d.fMonitor | d.gafExpression, str(name))
         return {"name": str(name), "address": f"0x{int(info.getAddress()):08X}",
                 "size": int(info.getSizeMAUs()),
-                "type": str(_safe(info.toString, "")).strip()}
+                "type": str(_safe(lambda: info.toString(), "")).strip()}
 
     def verify_image(self) -> str:
         """``CLoaderController.verifyDownload`` raises when the target differs
@@ -790,16 +1000,52 @@ class SimulatedTarget(TargetBackend):
         for loc, bl in self.breakpoints:
             if bl is None and kind == "entry" and loc == name:
                 return True
-            if bl is not None and kind == "line" and line == bl and \
-                    os.path.basename(file) == os.path.basename(loc):
+            if bl is not None and kind in ("line", "entry") and line == bl and \
+                    _base(file) == _base(loc):
                 return True
         return False
 
-    def set_breakpoint(self, location: str, line: Optional[int] = None) -> None:
+    def set_breakpoint(self, location: str, line=None,
+                       text: Optional[str] = None) -> Optional[str]:
         self._require()
-        if line is None and location not in self.functions:
-            raise TargetError(f"No function '{location}' in the program.")
-        self.breakpoints.append((location, None if line is None else int(line)))
+        location, line, text = split_location(location, line, text)
+        file = location
+        if not is_file(location):
+            if location not in self.functions:
+                raise TargetError(f"No function '{location}' in the program.")
+            if text is None:
+                self.breakpoints.append((location, None))
+                return None
+            file = self.functions[location].get("file", "")
+        lines = self._source(location)
+        if text is not None:
+            found = sorted({n for n, code in lines if text in code})
+            if len(found) != 1:
+                raise not_one_line(text, location, found)
+            self.breakpoints.append((file, found[0]))
+            return f"{file}:{found[0]}"
+        known = sorted({n for n, _code in lines}, key=lambda n: (abs(n - line), n))
+        if not known:
+            raise TargetError(f"No file '{location}' in the program.")
+        if line not in known:
+            raise no_code_there(file, line, sorted(known[:2]))
+        self.breakpoints.append((file, line))
+        return None
+
+    def _source(self, location: str) -> List[tuple]:
+        """(line, text) of the lines with code in a function or a file. The first
+        line of a function has its entry code, but no text to look for."""
+        def walk(body):
+            for s in body:
+                yield s.get("line", 0), s.get("text") or (
+                    f"{s['call']}();" if "call" in s else f"if ({s['if']})" if "if" in s else
+                    f"{s.get('set')} = {s.get('expr', '0')};")
+                yield from walk(s.get("then", []))
+                yield from walk(s.get("else", []))
+        name = _base(location)
+        return [ln for fn, f in self.functions.items()
+                if fn == location or _base(f.get("file", "")) == name
+                for ln in [(f.get("line", 0), ""), *walk(f.get("body", []))]]
 
     def clear_breakpoints(self) -> None:
         self.breakpoints = []

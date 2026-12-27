@@ -4,6 +4,7 @@ AI router (plan §3.2): provider config + SSE-streamed chat.
     GET    /api/ai/providers           → providers with configured flag + model catalogue
     PUT    /api/ai/providers/{id}       → set the API key (api-key providers; Copilot uses device flow)
     DELETE /api/ai/providers/{id}       → clear the stored key
+    POST   /api/ai/cli-file             → the model servers in a Copilot CLI file (nothing is stored)
     POST   /api/ai/chat                 → SSE stream: context, tool*, usage*, token, credits?, done|error
     POST   /api/ai/context              → estimated context use of a chat request
     GET    /api/ai/model-info           → context window / efforts / tools of one model
@@ -24,12 +25,13 @@ import contextlib
 import json
 import threading
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from Application_Logic import Logic_AI_CLI_File as cli_file
 from Application_Logic import Logic_AI_Providers as providers
 from Application_Logic import Logic_AI_Credentials as creds
 from Application_Logic.Logic_Target_Log import TargetLog, shorten
@@ -88,6 +90,13 @@ class EndpointBody(BaseModel):
     supports_tools: bool = False
     use_proxy: bool = False
     num_ctx: Optional[int] = None
+    # vLLM: what an imported file says about each model. None = keep what is
+    # stored, as long as the address stays the same.
+    models: Optional[Dict[str, dict]] = None
+
+
+class CLIFileBody(BaseModel):
+    path: str
 
 
 def _self_hosted(provider_id: str):
@@ -116,11 +125,35 @@ def set_provider_endpoint(provider_id: str, body: EndpointBody) -> dict:
     if body.num_ctx is not None:
         cfg["num_ctx"] = body.num_ctx
         cfg["num_ctx_chosen"] = True     # see OllamaProvider.chosen_num_ctx
+    before = p.endpoint()
+    if body.models is not None:
+        cfg["models"] = {k: cli_file.clean_limits(m) for k, m in body.models.items()}
+    elif before.get("models") and before.get("base_url") == cfg["base_url"]:
+        cfg["models"] = before["models"]
     creds.set_endpoint(provider_id, cfg)
     if body.api_key is not None:
         creds.set_key(provider_id, body.api_key)   # "" clears
     p.refresh_models()
     return _provider_view(p)
+
+
+@router.post("/cli-file")
+def read_cli_file(body: CLIFileBody) -> dict:
+    """The model servers in a Copilot CLI file. Nothing is stored: the settings
+    are filled in with the one the user picks."""
+    try:
+        with open(body.path, encoding="utf-8") as f:
+            text = f.read(cli_file.MAX_FILE_BYTES + 1)
+        if len(text) > cli_file.MAX_FILE_BYTES:
+            raise cli_file.CLIFileError("This file is too large for a Copilot CLI file.")
+        return {"servers": cli_file.read_servers(text)}
+    except UnicodeDecodeError as e:
+        raise HTTPException(status_code=400, detail="This isn't a text file.") from e
+    except cli_file.CLIFileError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except OSError as e:
+        raise HTTPException(status_code=400,
+                            detail=f"Can't read the file: {e.strerror or e}") from e
 
 
 @router.delete("/providers/{provider_id}/endpoint")

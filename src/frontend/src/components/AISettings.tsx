@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { AIProvider, AIModel, ProvidersResponse } from "../api/types";
+import type { AIProvider, AIModel, CLIFileServer, ProvidersResponse } from "../api/types";
+import { FolderPicker } from "./FolderPicker";
 
 // Providers that authenticate with a pasted API key (vs. Copilot's device flow).
 const KEY_PROVIDERS = new Set(["anthropic", "openai", "gemini"]);
@@ -368,6 +369,32 @@ function SelfHostedConfig({
   const [numCtx, setNumCtx] = useState<string>(ep.num_ctx ? String(ep.num_ctx) : "");
   const [busy, setBusy] = useState(false);
   const [test, setTest] = useState<{ ok: boolean; detail: string } | null>(null);
+  // Copilot CLI file: being picked, its servers to choose from, the one taken.
+  const [picking, setPicking] = useState(false);
+  const [servers, setServers] = useState<CLIFileServer[] | null>(null);
+  const [taken, setTaken] = useState<CLIFileServer | null>(null);
+
+  async function readFile(path: string) {
+    setPicking(false);
+    setTest(null);
+    setTaken(null);
+    setServers(null);
+    onNote(null);
+    try {
+      const r = await api.post<{ servers: CLIFileServer[] }>("/ai/cli-file", { path });
+      if (r.servers.length === 1 && !r.servers[0].problem) take(r.servers[0]);
+      else setServers(r.servers);
+    } catch (e) {
+      onNote(`Import failed: ${(e as Error).message}`);
+    }
+  }
+
+  function take(s: CLIFileServer) {
+    setServers(null);
+    setTaken(s);
+    setBaseUrl(s.base_url);
+    setTools(s.supports_tools);
+  }
 
   async function save() {
     setBusy(true);
@@ -382,8 +409,10 @@ function SelfHostedConfig({
         use_proxy: useProxy,
         // Empty: use the size set on the server for each model.
         ...(isOllama ? { num_ctx: Number(numCtx) || null } : {}),
+        ...(taken && taken.base_url === baseUrl.trim() ? { models: taken.models } : {}),
       });
       setApiKey("");
+      setTaken(null);
       onNote(`Saved ${provider.label} endpoint.`);
       await onChanged();
       await runTest();
@@ -421,6 +450,16 @@ function SelfHostedConfig({
 
   return (
     <div className="ai-selfhost">
+      {picking && (
+        <FolderPicker
+          mode="import"
+          exts={[".json"]}
+          title="Copilot CLI file with your model servers"
+          hint="Select the .json file"
+          onCancel={() => setPicking(false)}
+          onConfirm={readFile}
+        />
+      )}
       <div className="ai-prov-keyrow">
         <input
           className="ai-prov-key"
@@ -468,10 +507,43 @@ function SelfHostedConfig({
           </label>
         )}
       </div>
+      {servers && (
+        <div className="ai-selfhost-servers">
+          <span className="ai-prov-note">Which server should the app use?</span>
+          {servers.map((s, i) => (
+            <button
+              key={i}
+              className="scope-btn"
+              disabled={!!s.problem}
+              title={s.problem ?? s.base_url}
+              onClick={() => take(s)}
+            >
+              {s.name} · {s.problem ?? s.base_url}
+              {!s.problem && !s.supports_tools ? " · no tool calling" : ""}
+            </button>
+          ))}
+        </div>
+      )}
+      {taken && (
+        <span className="ai-prov-note">
+          Filled in from “{taken.name}”. Click Save & test to use it.
+          {taken.has_key ? " The file also has a key, which isn't imported. Enter it above." : ""}
+        </span>
+      )}
       <div className="ai-copilot-actions">
         <button className="save-btn" disabled={busy || !baseUrl.trim()} onClick={save}>
           {busy ? "…" : "Save & test"}
         </button>
+        {!isOllama && (
+          <button
+            className="scope-btn"
+            disabled={busy}
+            title="Take the address and the models' limits from the .json file that Copilot CLI uses for your own model servers"
+            onClick={() => setPicking(true)}
+          >
+            Import Copilot CLI file…
+          </button>
+        )}
         {provider.configured && (
           <>
             <button className="scope-btn" disabled={busy} onClick={runTest}>

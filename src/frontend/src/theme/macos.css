@@ -6433,6 +6433,12 @@ button.update-pill:hover {
   flex: none;
   width: 90px;
 }
+.ai-selfhost-servers {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
 .ai-selfhost-test {
   font-size: 12px;
 }

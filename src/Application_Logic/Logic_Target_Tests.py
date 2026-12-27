@@ -48,7 +48,7 @@ from typing import Callable, Dict, List, Optional
 
 from .Logic_Target_Log import TargetLog
 from .Logic_WinIdea_Bridge import (TargetBackend, TargetError, TargetUnavailable,
-                                   make_backend, summarize_checks)
+                                   is_file, make_backend, summarize_checks)
 
 SCRIPT_NAME = "<target-test>"
 MODULE_NAME = "target_tests"
@@ -68,11 +68,16 @@ DEFAULT_TEST_TIMEOUT_S = 120.0
 MAX_RUN_TIMEOUT_S = 60.0
 
 TARGET_API = {
-    "break_at": "break_at(location, line=None) — breakpoint on a function, or on file + line",
+    "break_at": "break_at(location, line=None, text=None) — breakpoint on a function: "
+                "break_at('Speed_Main'); on file + line: break_at('speed.c', 123); or on the "
+                "one line of a function that contains a text: "
+                "break_at('Speed_Main', text='if (a == B)'). Only lines with code can stop "
+                "the target",
     "clear_breakpoints": "clear_breakpoints() — remove every breakpoint the test set",
     "run_until_stop": "run_until_stop(timeout_s=2) — run; True if a breakpoint stopped "
                       "the target, False on timeout (the target is then stopped)",
-    "run_to": "run_to(location, line=None, timeout_s=2) — break_at + run_until_stop",
+    "run_to": "run_to(location, line=None, timeout_s=2, text=None) — break_at + "
+              "run_until_stop",
     "step": "step(kind='over') — 'over', 'into' or 'out'",
     "break_on_write": "break_on_write(variable) — stop when the variable is written",
     "break_on_read": "break_on_read(variable) — stop when the variable is read",
@@ -98,7 +103,7 @@ EXPECT_API = {
                   "(exact: nothing else)",
     "value": "value(expr, condition) — e.g. value('speed_out', '> 0') or value('a', 5)",
     "true": "true(condition, message='') — any condition computed in the script",
-    "not_reached": "not_reached(location, line=None, timeout_s=2) — running doesn't "
+    "not_reached": "not_reached(location, line=None, timeout_s=2, text=None) — running doesn't "
                    "stop there within the timeout",
 }
 SAFE_CALLS = {"range", "len", "int", "float", "str", "abs", "min", "max", "round",
@@ -249,7 +254,7 @@ def referenced_functions(code: str) -> List[str]:
             args = node.args
             if attr in ("break_at", "run_to", "stopped_at", "not_reached") and args \
                     and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str) \
-                    and not (len(args) > 1 or any(k.arg == "line" for k in node.keywords)):
+                    and not is_file(args[0].value):
                 names.append(args[0].value)
             if attr == "call_stack" and args and isinstance(args[0], (ast.List, ast.Tuple)):
                 names.extend(e.value for e in args[0].elts
@@ -316,6 +321,7 @@ class Recorder:
     def __init__(self):
         self.steps: List[dict] = []
         self.expectations: List[dict] = []
+        self.breakpoints: List[tuple] = []       # the script's: (backend method, arguments)
         self.t0 = time.monotonic()
 
     def step(self, call: str, args, **extra) -> dict:
@@ -323,6 +329,24 @@ class Recorder:
              "t_ms": int((time.monotonic() - self.t0) * 1000), **extra}
         self.steps.append(s)
         return s
+
+
+def _script_error_line(e: BaseException) -> int:
+    """The script line an exception came from; 0 when it wasn't in the script."""
+    return next((f.lineno for f in reversed(traceback.extract_tb(e.__traceback__))
+                 if f.filename == SCRIPT_NAME), 0)
+
+
+def _set_breakpoint(backend, rec: "Recorder", kind: str, *args):
+    """Sets one, and notes it: ``not_reached`` takes them away for a while."""
+    at = getattr(backend, kind)(*args)
+    rec.breakpoints.append((kind, args))
+    return at
+
+
+def _place(location, line, text) -> list:
+    """The arguments of a breakpoint, as the steps show them."""
+    return [location] + [a for a in (line, text) if a is not None]
 
 
 class TargetAPI:
@@ -343,12 +367,13 @@ class TargetAPI:
             s["result"] = out
         return out
 
-    def break_at(self, location, line=None):
-        args = [location] + ([line] if line is not None else [])
-        return self._do("target.break_at", args,
-                        lambda: self._b.set_breakpoint(str(location), line))
+    def break_at(self, location, line=None, text=None):
+        return self._do("target.break_at", _place(location, line, text),
+                        lambda: _set_breakpoint(self._b, self._r, "set_breakpoint",
+                                                str(location), line, text))
 
     def clear_breakpoints(self):
+        self._r.breakpoints.clear()
         return self._do("target.clear_breakpoints", [], self._b.clear_breakpoints)
 
     def run_until_stop(self, timeout_s=2.0):
@@ -364,8 +389,8 @@ class TargetAPI:
         out = self._do("target.run_until_stop", [timeout_s], go)
         return bool(out["stopped"])
 
-    def run_to(self, location, line=None, timeout_s=2.0):
-        self.break_at(location, line)
+    def run_to(self, location, line=None, timeout_s=2.0, text=None):
+        self.break_at(location, line, text)
         return self.run_until_stop(timeout_s)
 
     def step(self, kind="over"):
@@ -377,7 +402,8 @@ class TargetAPI:
         name = {"write": "break_on_write", "read": "break_on_read",
                 "any": "break_on_access"}[access]
         return self._do(f"target.{name}", [variable],
-                        lambda: self._b.set_data_breakpoint(str(variable), access))
+                        lambda: _set_breakpoint(self._b, self._r, "set_data_breakpoint",
+                                                str(variable), access))
 
     def break_on_write(self, variable):
         return self._break_on(variable, "write")
@@ -471,18 +497,23 @@ class ExpectAPI:
         return self._record("expect.true", [message], bool(condition), bool(condition),
                             message)
 
-    def not_reached(self, location, line=None, timeout_s=2.0):
-        self._b.set_breakpoint(str(location), line)
-        self._b.run()
-        hit = self._b.wait_until_stopped(min(float(timeout_s), MAX_RUN_TIMEOUT_S))
-        if not hit:
-            self._b.stop()
-        st = self._b.status()
-        reached = hit and (line is not None or st.get("function") == location)
-        actual = ("not reached" if not hit else
-                  f"stopped in {st.get('function')}" if not reached else "reached")
-        return self._record("expect.not_reached", [location] + ([line] if line else []),
-                            not reached, actual)
+    def not_reached(self, location, line=None, timeout_s=2.0, text=None):
+        """Only this breakpoint is set while the target runs. Stops at the script's
+        others would use up the time, and could be taken for this one."""
+        others = list(self._r.breakpoints)
+        if others:
+            self._b.clear_breakpoints()
+        try:
+            _set_breakpoint(self._b, self._r, "set_breakpoint", str(location), line, text)
+            self._b.run()
+            reached = self._b.wait_until_stopped(min(float(timeout_s), MAX_RUN_TIMEOUT_S))
+            if not reached:
+                self._b.stop()
+        finally:
+            for kind, args in others:
+                getattr(self._b, kind)(*args)
+        return self._record("expect.not_reached", _place(location, line, text),
+                            not reached, "reached" if reached else "not reached")
 
 
 class _Module:
@@ -564,11 +595,9 @@ def execute(code: str, backend: TargetBackend,
     except StopRequested:
         verdict, message = VERDICT_STOPPED, "Stopped by the user."
     except TargetError as e:
-        verdict, message = VERDICT_ERROR, f"line {_last_line(rec)}: {e}"
+        verdict, message = VERDICT_ERROR, f"line {_script_error_line(e) or _last_line(rec)}: {e}"
     except Exception as e:  # noqa: BLE001 — a script bug is a test error, not a crash
-        tb = traceback.extract_tb(e.__traceback__)
-        line = next((f.lineno for f in reversed(tb) if f.filename == SCRIPT_NAME), 0)
-        verdict, message = VERDICT_ERROR, f"line {line}: {type(e).__name__}: {e}"
+        verdict, message = VERDICT_ERROR, f"line {_script_error_line(e)}: {type(e).__name__}: {e}"
     finally:
         sys.settrace(old_trace)
         try:

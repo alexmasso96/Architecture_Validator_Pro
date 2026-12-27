@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, os.path.abspath("src"))
 
+from Application_Logic import Logic_AI_CLI_File as cli_file
 from Application_Logic import Logic_AI_Credentials as creds
 from Application_Logic import Logic_AI_Providers as prov
 
@@ -393,6 +394,120 @@ def test_endpoint_routes(stub_server):
 
         d = c.delete("/api/ai/providers/vllm/endpoint", headers=auth).json()
         assert d["configured"] is False and d["models"] == []
+
+
+# ---------------------------------------------------------------------------
+# Copilot CLI file with the company's own model servers
+# ---------------------------------------------------------------------------
+def _cli_file(url="http://gpu-box:8800/v1", **provider):
+    return {
+        "providers": [
+            {"name": "main", "type": "openai", "baseUrl": url, "wireApi": "completions", **provider},
+            {"name": "second", "type": "openai", "baseUrl": "http://gpu-box:8000/v1"},
+            {"name": "other", "type": "azure", "baseUrl": "http://gpu-box:9000"},
+        ],
+        "models": [
+            {"id": "cli-name", "provider": "main", "name": "Qwen (main)",
+             "wireModel": "Qwen/Qwen2.5-Coder-32B-Instruct",
+             "maxContextWindowTokens": 262144, "maxOutputTokens": 16384,
+             "capabilities": {"supports": {"toolCalls": True,
+                                           "reasoning_effort": ["low", "medium", "xhigh", "odd"]}}},
+            {"id": "plain", "provider": "second",
+             "capabilities": {"supports": {"toolCalls": False}}},
+        ],
+    }
+
+
+def test_cli_file_servers():
+    main, second, other = cli_file.read_servers("\ufeff" + json.dumps(_cli_file(apiKey="s3cret")))
+    assert main["base_url"] == "http://gpu-box:8800"
+    assert main["supports_tools"] is True and main["problem"] is None
+    assert main["models"] == {"Qwen/Qwen2.5-Coder-32B-Instruct": {
+        "name": "Qwen (main)", "context_tokens": 262144, "max_output_tokens": 16384,
+        "efforts": ["low", "medium", "xhigh"], "tools": True}}
+    assert main["has_key"] is True and "s3cret" not in json.dumps(main)
+    assert second["models"] == {"plain": {"tools": False}} and second["supports_tools"] is False
+    assert "azure" in other["problem"]
+
+
+@pytest.mark.parametrize("text", ["", "{", "[]", "null", "{}", '{"providers": []}',
+                                  '{"providers": "x"}', "[" * 100000])
+def test_cli_file_that_is_not_one(text):
+    with pytest.raises(cli_file.CLIFileError):
+        cli_file.read_servers(text)
+
+
+def test_cli_file_with_odd_values():
+    text = json.dumps({"providers": [{"baseUrl": 5}, {"name": "a", "baseUrl": "http://x"}],
+                       "models": [3, {"provider": "a", "id": 7},
+                                  {"provider": "a", "id": "m", "maxOutputTokens": "many",
+                                   "capabilities": []}]})
+    first, second = cli_file.read_servers(text)
+    assert first["problem"] and second["models"] == {"m": {}}
+
+
+def test_cli_file_to_a_request(stub_server, tmp_path):
+    """The whole way: read the file, save the server, ask with an effort level."""
+    from fastapi.testclient import TestClient
+    from backend.app import create_app
+    auth = {"Authorization": "Bearer t"}
+    path = tmp_path / "cli.json"
+    path.write_text(json.dumps(_cli_file(stub_server + "/v1")), encoding="utf-8")
+    model = "Qwen/Qwen2.5-Coder-32B-Instruct"
+    with TestClient(create_app(token="t")) as c:
+        r = c.post("/api/ai/cli-file", json={"path": str(path)}, headers=auth)
+        s = r.json()["servers"][0]
+        assert creds.get_endpoint("vllm") is None              # reading stores nothing
+        body = {"base_url": s["base_url"], "supports_tools": s["supports_tools"]}
+        v = c.put("/api/ai/providers/vllm/endpoint", json={**body, "models": s["models"]},
+                  headers=auth).json()
+        assert v["models"][0]["name"] == "Qwen (main)"
+        assert v["models"][0]["context_tokens"] == 32768       # the server's, not the file's
+        info = c.get("/api/ai/model-info", params={"provider_id": "vllm", "model": model},
+                     headers=auth).json()
+        assert info["efforts"] == ["low", "medium", "xhigh"] and info["tools"] is True
+
+        # Saving again without a file keeps them; another address drops them.
+        c.put("/api/ai/providers/vllm/endpoint", json=body, headers=auth)
+        assert creds.get_endpoint("vllm")["models"] == s["models"]
+
+        _Stub.script = [{"choices": [{"message": {"role": "assistant", "content": "Hi"}}]}]
+        prov.generate_with_tools("vllm", model, [{"role": "user", "content": "x"}], tools=[],
+                                 tool_executor=lambda n, a: "",
+                                 options={"effort": "xhigh", "max_output_tokens": 99999})
+        sent = [q[3] for q in _Stub.requests_seen if q[0] == "POST"][-1]
+        assert sent["reasoning_effort"] == "xhigh" and sent["max_tokens"] == 16384
+
+        c.put("/api/ai/providers/vllm/endpoint", json={"base_url": "http://127.0.0.1:9"},
+              headers=auth)
+        assert "models" not in creds.get_endpoint("vllm")
+
+        for bad in (tmp_path / "missing.json", tmp_path):
+            assert c.post("/api/ai/cli-file", json={"path": str(bad)},
+                          headers=auth).status_code == 400
+        path.write_bytes(b"\xff\xfe\x00\x01")
+        assert c.post("/api/ai/cli-file", json={"path": str(path)}, headers=auth).status_code == 400
+
+
+def test_vllm_tools_off_for_one_model():
+    p = prov.get_provider("vllm")
+    creds.set_endpoint("vllm", {"base_url": "http://x", "supports_tools": True,
+                                "models": {"a": {"tools": False}, "b": {"tools": True}}})
+    assert [p.supports_tools_for(m) for m in ("a", "b", "unknown")] == [False, True, True]
+    creds.set_endpoint("vllm", {"base_url": "http://x", "supports_tools": False,
+                                "models": {"b": {"tools": True}}})
+    assert p.supports_tools_for("b") is False                  # the user's setting wins
+
+
+@pytest.mark.parametrize("content,answer", [
+    ("<think>maybe [READ: a.c]</think>\n\nIt is 5.", "It is 5."),
+    ("maybe [READ: a.c]\n</think>\nIt is 5.", "It is 5."),
+    ("It is 5.", "It is 5."),
+    ("The tags are <think> and </think>.", "The tags are <think> and </think>."),
+])
+def test_vllm_thinking_is_not_the_answer(content, answer):
+    data = {"choices": [{"message": {"content": content}}]}
+    assert prov.get_provider("vllm").parse_response(data) == answer
 
 
 if __name__ == "__main__":

@@ -192,7 +192,8 @@ class WatchedTarget:
             if self._call("wait_until_stopped", self._backend.wait_until_stopped,
                           (min(self.WAIT_SLICE, left),), {}):
                 return True
-            if left <= self.WAIT_SLICE or self.stop_check():
+            # The simulator has no clock: waiting again changes nothing.
+            if left <= self.WAIT_SLICE or self.stop_check() or self._backend.kind == "simulator":
                 return False
 
     def __getattr__(self, name):
