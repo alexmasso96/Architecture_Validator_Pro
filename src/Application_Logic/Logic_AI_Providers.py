@@ -38,6 +38,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import requests
 import urllib3
 
+from .Logic_App_Log import logged_agent
 from . import Logic_AI_Credentials as creds
 
 # ---------------------------------------------------------------------------
@@ -1388,8 +1389,9 @@ class GeminiProvider(AIProvider):
             body["systemInstruction"] = {"parts": [{"text": system}]}
         if tools_param:
             body["tools"] = tools_param
-        url = f"{GEMINI_BASE}/{model}:generateContent?key={key}"
-        headers = {"Content-Type": "application/json"}
+        url = f"{GEMINI_BASE}/{model}:generateContent"
+        # Not in the URL: error texts and proxies' logs repeat that.
+        headers = {"Content-Type": "application/json", "x-goog-api-key": key}
         return url, headers, body
 
     def efforts_for(self, model):
@@ -1453,7 +1455,7 @@ class GeminiProvider(AIProvider):
         if not key:
             return []
         try:
-            resp = requests.get(f"{GEMINI_MODELS_URL}?key={key}", timeout=15)
+            resp = requests.get(GEMINI_MODELS_URL, headers={"x-goog-api-key": key}, timeout=15)
             if resp.status_code != 200:
                 return []
             out = []
@@ -2122,6 +2124,7 @@ def _free_context(added: List[Message], tokens: float, scale: float) -> bool:
     return changed
 
 
+@logged_agent
 def generate_with_tools(provider_id: str, model: str, messages: List[Message],
                         tools: "List[Tool]", tool_executor,
                         system_prompt: Optional[str] = None,

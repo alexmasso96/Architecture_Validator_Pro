@@ -31,20 +31,18 @@ def test_save_as_release_handling():
 
         # 2. Create Release_1 with data
         rel1 = mgr.create_release("Release_1", "First active release")
-        rel1_data = {"rows": [{"port": "A", "val": "1"}]}
-        mgr._save_data(rel1, rel1_data)
+        mid = old_db.create_model("M", "In Work")
+        old_db.save_model_rows(mid, [{"port": "A", "val": "1"}])
 
         # 3. Create Release_2 with data (simulate lazy-loaded)
         rel2 = mgr.create_release("Release_2", "Second release (lazy-loaded)")
-        rel2_data = {"rows": [{"port": "B", "val": "2"}]}
-        mgr._save_data(rel2, rel2_data)
+        old_db.save_model_rows(mid, [{"port": "B", "val": "2"}])
         rel2.data_cache = None  # simulate lazy loading
 
         # 4. Create a baseline
         baseline = mgr.create_baseline(
             release_index=1,  # Release_1 is at index 1 (Release_2 inserted at 0)
             baseline_name="Baseline_1",
-            active_model_data={"rows": [{"port": "A", "val": "1"}]}
         )
         baseline.data_cache = None  # simulate lazy loading
 
@@ -69,26 +67,22 @@ def test_save_as_release_handling():
 
         # 6. Verify data for each release
         rel1_loaded = next(r for r in mgr2.releases if r.name == "Release_1")
-        data1 = mgr2._load_data(rel1_loaded)
-        assert data1["rows"][0]["port"] == "A"
+        assert new_db.get_release_model_rows(rel1_loaded.id, mid)[0]["port"] == "A"
         print("✓ Release_1 data intact after Save As.")
 
         rel2_loaded = next(r for r in mgr2.releases if r.name == "Release_2")
-        data2 = mgr2._load_data(rel2_loaded)
-        assert data2["rows"][0]["port"] == "B"
+        assert new_db.get_model_rows(mid)[0]["port"] == "B"       # it's the open one
         print("✓ Release_2 data intact after Save As.")
 
         base_loaded = next(r for r in mgr2.releases if r.name == "Baseline_1")
-        data_base = mgr2._load_data(base_loaded)
-        assert data_base["rows"][0]["port"] == "A"
+        assert new_db.get_release_model_rows(base_loaded.id, mid)[0]["port"] == "A"
         print("✓ Baseline_1 data intact after Save As.")
 
-        # 7. Activate a release and reload data
-        idx2 = mgr2.releases.index(rel2_loaded)
-        r = mgr2.set_active_release(idx2)
-        assert r is not None
-        assert r.data_cache["rows"][0]["port"] == "B"
-        print("✓ Lazy-load via set_active_release works correctly.")
+        # 7. Activate releases: the table follows
+        for loaded, port in ((rel1_loaded, "A"), (rel2_loaded, "B")):
+            assert mgr2.activate_release(mgr2.releases.index(loaded)) is not None
+            assert new_db.get_model_rows(mid)[0]["port"] == port
+        print("✓ Activating a release puts its ports in the table.")
 
         new_db.close()
         print("\nALL SAVE AS RELEASE HANDLING UNIT TESTS PASSED!")

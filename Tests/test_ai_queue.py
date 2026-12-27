@@ -140,9 +140,10 @@ def test_it_stops_at_the_time_to_stop_even_in_the_middle(queue):
     queue.add(q.TARGET, "a", {})
     queue.add(q.TARGET, "b", {})
     _begin(queue)
-    stop = _stop(stop_at=q.now() + datetime.timedelta(seconds=1))
+    stop = _stop()
 
     def work(item, s, log):
+        stop.stop_at = q.now() + datetime.timedelta(seconds=1)     # from now, on a busy computer too
         while not s.is_set():
             time.sleep(0.02)
         raise providers.AIStopped()

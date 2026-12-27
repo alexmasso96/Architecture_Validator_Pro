@@ -10,6 +10,16 @@ sys.path.append(os.path.abspath("src"))
 from Application_Logic.Logic_Database import ProjectDatabase
 
 
+def save_old_release_rows(db, release_id, rows):
+    """The one list of ports a release had up to project format 5. The app only
+    reads it now."""
+    import json
+    db._conn.executemany(
+        "INSERT INTO release_rows (release_id, row_index, row_data) VALUES (?,?,?)",
+        [(release_id, i, db._enc_text("A", json.dumps(r))) for i, r in enumerate(rows)])
+    db.commit()
+
+
 def make_project_db(db_path: str,
                     layout=None,
                     models=None,
@@ -60,7 +70,7 @@ def make_project_db(db_path: str,
             first_release_id = rid
         rows = r.get("rows", [])
         if rows:
-            db.save_release_rows(rid, rows)
+            save_old_release_rows(db, rid, rows)
 
     # Set first release as active by default
     if first_release_id is not None:

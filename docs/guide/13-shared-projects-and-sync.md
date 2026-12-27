@@ -46,6 +46,10 @@ Click **Open Sync Worker…** in the tray menu to see your shared projects and e
 
 If someone's PC stops while they're editing, their lock stays behind. A live session updates its lock every minute, so the Sync Worker can tell how long a lock has been silent. After 10 minutes of silence you can open the project for editing straight away. Nobody has to wait, and a wrong clock on either PC can't free a lock that's in use. Without the Sync Worker running, the app has to watch the lock itself for those 10 minutes.
 
+## When a new version changes the project format
+
+The app asks before it converts a shared project. Afterwards, everyone who works with it needs that version or a newer one. Until then, others can go on as before. If you aren't ready yet, open the project to view it: that changes nothing. PCs that aren't updated say *App versions disagree on the project format* when they sync.
+
 ## When something goes wrong
 
 | Situation | What you'll see |

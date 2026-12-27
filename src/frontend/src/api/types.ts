@@ -11,6 +11,7 @@ export interface ProjectStatus {
   active_release: string | null;
   active_release_id?: number | null;
   active_release_is_baseline?: boolean;
+  active_model_in_release?: boolean; // false: the open baseline has no ports of the open model
   model_count: number;
   release_count: number;
   lock_info: Record<string, unknown> | null;

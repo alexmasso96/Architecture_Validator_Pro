@@ -19,7 +19,8 @@ import logging
 import tempfile
 from pathlib import Path
 
-logging.disable(logging.CRITICAL)
+import pytest
+
 sys.path.append(os.path.abspath("src"))
 
 from core.elf_parser import ELFParser
@@ -29,6 +30,14 @@ from Application_Logic.Logic_Database import ProjectDatabase
 
 ELF = str(Path(__file__).parent / "Resources" / "sample.elf")
 PW = "Sup3r-Secret-Pass!"
+
+
+@pytest.fixture(autouse=True)
+def _quiet():
+    """Only for these tests: it applies to the whole process."""
+    logging.disable(logging.CRITICAL)
+    yield
+    logging.disable(logging.NOTSET)
 
 
 def _encrypted_db(tmp: str) -> ProjectDatabase:
@@ -185,5 +194,4 @@ def test_export_elf_cache_failure_preserves_previous_cache():
 
 
 if __name__ == "__main__":
-    import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))

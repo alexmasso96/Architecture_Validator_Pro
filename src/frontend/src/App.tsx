@@ -9,6 +9,7 @@ import { JobProgressOverlay } from "./components/JobProgressOverlay";
 import { Preferences } from "./components/Preferences";
 import { StartScreen } from "./components/StartScreen";
 import { Titlebar, type Tab } from "./components/Titlebar";
+import { uiLog } from "./uiLog";
 import { AIChat } from "./views/AIChat";
 import { AIGeneration } from "./views/AIGeneration";
 import { ChangeLog } from "./views/ChangeLog";
@@ -142,6 +143,7 @@ export default function App() {
   }, [status?.tracked, status?.path]);
 
   const toast = useCallback((msg: string) => {
+    uiLog("message", msg);
     setToastMsg(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     // Longer messages (warnings) stay up long enough to be read.

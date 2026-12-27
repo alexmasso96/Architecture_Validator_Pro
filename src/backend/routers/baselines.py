@@ -1,7 +1,7 @@
 """
 Baselines router (plan §3.2 / §7).
 
-A baseline is a frozen snapshot of a release's active-model data + the column
+A baseline is a frozen snapshot of a release's ports, of every model, + the column
 layout at snapshot time. Creation mirrors the Qt ``handle_create_baseline``
 headlessly: assemble ``layout_data`` (columns + settings + test-case design) and
 ``active_model_data`` (rows + per-model metadata), then
@@ -14,10 +14,13 @@ headlessly: assemble ``layout_data`` (columns + settings + test-case design) and
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
+from Application_Logic.Logic_Release_Rows import ports_of
 
 from ..deps import get_bus, get_state
 from ..events import EventBus
@@ -28,9 +31,10 @@ router = APIRouter(prefix="/api/baselines", tags=["baselines"],
                    dependencies=[Depends(require_token)])
 
 
-def _guard(fn):
+def _guard(fn, lock=nullcontext()):
     try:
-        return fn()
+        with lock:
+            return fn()
     except ProjectError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -88,7 +92,6 @@ def create_baseline(body: CreateBaselineBody, state: AppState = Depends(get_stat
         }
         meta = db.get_model_metadata(active.id)
         active_model_data = {
-            "rows": db.get_model_rows(active.id),
             "column_metadata": meta.get("column_metadata", {}) or {},
             "release_results": meta.get("release_results", {}) or {},
         }
@@ -101,8 +104,8 @@ def create_baseline(body: CreateBaselineBody, state: AppState = Depends(get_stat
         bus.publish("db-changed", {"reason": "baseline-created", "baseline_id": baseline.id})
         return {"id": baseline.id, "name": baseline.name,
                 "parent_release_name": baseline.parent_release_name,
-                "row_count": len(active_model_data["rows"])}
-    return _guard(go)
+                "row_count": db.count_release_ports(baseline.id)}
+    return _guard(go, state.ports_lock)
 
 
 SEARCH_TYPES = {"Port Search", "Function Search", "Variable Search"}
@@ -202,7 +205,11 @@ def diff_baseline(baseline_id: int, model_id: Optional[int] = None,
         compare_cols = [n for (n, _t, _v, _w) in layout]
         key_cols = _key_columns(layout)
         current = db.get_model_rows(mid)
-        baseline = db.get_release_rows(baseline_id)
+        baseline = ports_of(db, baseline_id, mid)
+        if baseline is None:
+            name = next((m.name for m in mgr_a.models if m.id == mid), str(mid))
+            raise ProjectError(f"The baseline '{b.name}' has no ports of the model '{name}'. Baselines "
+                               "made with an older version hold only the model that was open.")
 
         diff = _diff_table(current, baseline, key_cols, compare_cols)
         return {"baseline_id": baseline_id, "baseline_name": b.name, "model_id": mid,
@@ -211,7 +218,9 @@ def diff_baseline(baseline_id: int, model_id: Optional[int] = None,
 
 
 @router.get("/{baseline_id}")
-def get_baseline(baseline_id: int, state: AppState = Depends(get_state)) -> dict:
+def get_baseline(baseline_id: int, model_id: Optional[int] = None,
+                 state: AppState = Depends(get_state)) -> dict:
+    """A baseline's layout, and the ports of one model (the active one by default)."""
     def go():
         db = state.require_open()
         rm = state.require_releases()
@@ -220,12 +229,14 @@ def get_baseline(baseline_id: int, state: AppState = Depends(get_state)) -> dict
             raise ProjectError(f"No such baseline: {baseline_id}")
         layout_blob = db.get_meta(f"baseline_layout_{baseline_id}")
         layout = json.loads(layout_blob) if layout_blob else {}
-        rows = db.get_release_rows(baseline_id)
+        mid = model_id if model_id is not None else state.require_arch().active_model_id
+        rows = (ports_of(db, baseline_id, mid) if mid is not None else None) or []
         return {
             "id": b.id,
             "name": b.name,
             "parent_release_name": b.parent_release_name,
             "layout": layout,
+            "model_id": mid,
             "row_count": len(rows),
             "rows": [{"row_index": i, "cells": r} for i, r in enumerate(rows)],
         }

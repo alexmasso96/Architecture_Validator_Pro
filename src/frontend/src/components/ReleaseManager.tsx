@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { keptMessage, UnassignedPorts } from "./UnassignedPorts";
 import { api } from "../api/client";
 import { useSSE } from "../api/useSSE";
 import type { LineageNode, LineageResponse } from "../api/types";
@@ -100,9 +101,11 @@ export function ReleaseManager({
     if (node.is_deleted || node.is_active) return;
     run(async () => {
       try {
-        await api.post(`/releases/${node.id}/activate`);
+        const { kept_as } = await api.post<{ kept_as: string | null }>(`/releases/${node.id}/activate`);
         toast(
-          node.is_baseline
+          kept_as
+            ? keptMessage(kept_as)
+            : node.is_baseline
             ? `Loaded baseline “${node.name}” (read-only)`
             : `Switched to “${node.name}”`,
         );
@@ -279,6 +282,7 @@ export function ReleaseManager({
           </button>
         </div>
 
+        <UnassignedPorts canEdit={projectEditable} toast={toast} />
         <div className="rm-body">
           {loading && nodes.length === 0 ? (
             <div className="mm-empty">

@@ -60,7 +60,8 @@ def _model_tables(*names: str) -> tuple:
 # Children come before parents: a row's filter can read its parent, so the parent
 # has to outlast it while deletions are applied.
 SECTIONS = (
-    Section(SCOPE_RELEASE, "Table", _release_tables("release_rows", "release_column_metadata")),
+    Section(SCOPE_RELEASE, "Table", _release_tables(
+        "release_rows", "release_model_rows", "release_models", "release_column_metadata")),
     Section(SCOPE_RELEASE, "Results", _release_tables("release_results")),
     Section(SCOPE_RELEASE, "Source", _release_tables("release_source_files")),
     Section(SCOPE_RELEASE, "Objects", _release_tables(
@@ -132,10 +133,22 @@ def _mark_sql(section: Section, table: Table, row: str) -> str:
             f"VALUES ({scope}, {label}, 0, 1) {upsert};")
 
 
-def trigger_statements() -> list:
+def tables_of(conn) -> set:
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def missing_tables(conn) -> set:
+    """Synced tables this database doesn't have: it's from an older app."""
+    return {t.name for s in SECTIONS for t in s.tables} - tables_of(conn)
+
+
+def trigger_statements(have=None) -> list:
+    """For all tables, or those in ``have``."""
     statements = []
     for section in SECTIONS:
         for table in section.tables:
+            if have is not None and table.name not in have:
+                continue
             for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
                 name = f"sync_{section.name.replace(' ', '_')}_{table.name}_{event.lower()}"
                 when = ""
@@ -149,5 +162,11 @@ def trigger_statements() -> list:
 
 def install_triggers(conn) -> None:
     """Adds every trigger in one transaction. One each would be about a hundred
-    commits, and on a network share each of those is a journal file and a flush."""
-    conn.executescript("BEGIN;\n" + "\n".join(trigger_statements()) + "\nCOMMIT;")
+    commits, and on a network share each of those is a journal file and a flush.
+
+    A shared copy from an older app may lack a table. Its triggers are added when
+    the format is upgraded."""
+    have = tables_of(conn)
+    if "sync_sections" not in have:
+        return                  # they would write to it, and stop every edit
+    conn.executescript("BEGIN;\n" + "\n".join(trigger_statements(have)) + "\nCOMMIT;")

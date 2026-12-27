@@ -25,7 +25,10 @@ from .events import EventBus
 from .handlers import register_handlers
 from .jobs import JobManager
 from .security import generate_token
+from Application_Logic import Logic_App_Log as app_log
+
 from .state import AppState
+from .request_log import RequestLog
 from .routers import ai as ai_router
 from .routers import ai_queue as ai_queue_router
 from .routers import architecture as architecture_router
@@ -36,6 +39,7 @@ from .routers import fs as fs_router
 from .routers import imports as imports_router
 from .routers import injection as injection_router
 from .routers import jobs as jobs_router
+from .routers import log as log_router
 from .routers import prefs as prefs_router
 from .routers import project as project_router
 from .routers import releases as releases_router
@@ -68,17 +72,23 @@ def create_app(
     async def lifespan(app: FastAPI):
         bus.bind_loop(asyncio.get_running_loop())
         logger.info("Worker ready. Session token: %s", app.state.token)
+        # In the background: a log folder on a share that is gone must not stop the app.
+        log_router.start(log_router.log_dir(), wait=False)
         try:
             yield
         finally:
+            app_log.write("APP", f"Closing. Memory: {app_log.memory()}")
             jobs.shutdown()
             state.shutdown_project()
+            app_log.APP_LOG.stop()
 
     app = FastAPI(title="Architecture Validator — Worker", lifespan=lifespan)
     app.state.bus = bus
     app.state.appstate = state
     app.state.jobs = jobs
     app.state.token = token or os.environ.get("ARCH_API_TOKEN") or generate_token()
+
+    app.add_middleware(RequestLog)
 
     @app.middleware("http")
     async def _stop_reads_during_pull(request, call_next):
@@ -138,6 +148,7 @@ def create_app(
     app.include_router(changelog_router.router)
     app.include_router(ai_router.router)
     app.include_router(ai_queue_router.router)
+    app.include_router(log_router.router)
     app.include_router(imports_router.router)
     app.include_router(fs_router.router)
     app.include_router(injection_router.router)

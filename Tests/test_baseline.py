@@ -41,7 +41,8 @@ def test_baseline_features():
                     {"TC. ID": {"text": "TC_001"}, "Input Port": {"text": "PortA"}}
                 ]
             }
-            mgr._save_data(rel, sample_data)
+            model_id = db.create_model("M", "In Work")
+            db.save_model_rows(model_id, sample_data["rows"])
 
             # 3. Create a baseline
             layout_data = {
@@ -75,7 +76,7 @@ def test_baseline_features():
             print("Test 3: Baseline data and layout stored in DB.")
 
             # Validate rows stored in DB
-            rows_from_db = db.get_release_rows(baseline.id)
+            rows_from_db = db.get_release_model_rows(baseline.id, model_id)
             assert rows_from_db[0]["TC. ID"]["text"] == "TC_001"
             print("Test 4: Saved contents are correct.")
 

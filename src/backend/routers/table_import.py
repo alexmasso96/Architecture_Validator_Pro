@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from contextlib import nullcontext
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -36,9 +37,10 @@ router = APIRouter(prefix="/api/import", tags=["import"],
                    dependencies=[Depends(require_token)])
 
 
-def _guard(fn):
+def _guard(fn, lock=nullcontext()):
     try:
-        return fn()
+        with lock:
+            return fn()
     except ProjectError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -315,6 +317,7 @@ def _history(db, description: str) -> None:
 def import_commit(body: CommitBody, state: AppState = Depends(get_state),
                   bus: EventBus = Depends(get_bus)) -> dict:
     """Apply a staged diff. Locked cells are never overwritten (#7)."""
+    _guard(state.require_table_edit)         # before the diff is used up
     with _diffs_lock:
         staged = _diffs.pop(body.diff_id, None)
     if staged is None:
@@ -323,7 +326,7 @@ def import_commit(body: CommitBody, state: AppState = Depends(get_state),
                                    "run the diff again.")
 
     def go():
-        db = state.require_edit()
+        db = state.require_table_edit()
         mgr = state.require_arch()
         label = staged["profile_name"] or "table import"
 
@@ -388,7 +391,7 @@ def import_commit(body: CommitBody, state: AppState = Depends(get_state),
                 "cells_updated": applied_cells,
                 "locked_skipped": diff["locked"],
                 "conflicts": diff["conflicts"]}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 # ---------------------------------------------------------------------------

@@ -157,6 +157,7 @@ def is_marked_text(value) -> bool:
 _MIGRATION_TARGETS = [
     ("A", "architecture_rows", ("model_id", "row_index"), "row_data", False),
     ("A", "release_rows", ("release_id", "row_index"), "row_data", False),
+    ("A", "release_model_rows", ("release_id", "model_id", "row_index"), "row_data", False),
     ("A", "release_results", ("release_id", "col_name"), "results", False),
     ("A", "release_column_metadata", ("release_id", "col_name"), "metadata", False),
     ("A", "model_metadata", ("model_id", "key"), "value", False),
@@ -234,18 +235,12 @@ def migrate_to_per_block(db, password: str, meta_keys=None) -> "BlockCipher":
         ("enc_scheme", ENC_SCHEME),
         ("enc_kdf_salt", base64.urlsafe_b64encode(salt).decode("ascii")),
         ("enc_canary", cipher.make_canary()),
-        ("schema_version", str(_schema_version())),
     ):
         conn.execute(
             "INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)",
             (key, val))
     conn.commit()
     return cipher
-
-
-def _schema_version() -> int:
-    from .Logic_Database import DB_SCHEMA_VERSION
-    return DB_SCHEMA_VERSION
 
 
 def _migrate_history(conn, cipher: "BlockCipher") -> None:

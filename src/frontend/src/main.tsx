@@ -6,6 +6,7 @@ import "./monaco"; // bundle Monaco locally (no CDN) — must run before any Edi
 import { initTheme } from "./theme";
 import { bootstrapToken } from "./native";
 import { loadPrefs } from "./prefs";
+import { startUiLog } from "./uiLog";
 
 // In the desktop shell, pull the session token through the pywebview bridge
 // before the first API call. In a browser this resolves immediately (no-op).
@@ -15,6 +16,7 @@ bootstrapToken()
   // origin-scoped localStorage between sessions.
   .then(() => loadPrefs())
   .then(() => {
+    startUiLog();
     initTheme(); // apply persisted theme mode + accent before first paint
 
     createRoot(document.getElementById("root")!).render(

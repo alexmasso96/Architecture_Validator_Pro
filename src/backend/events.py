@@ -13,6 +13,8 @@ import asyncio
 import logging
 from typing import Any, Optional
 
+from Application_Logic import Logic_App_Log as app_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -22,6 +24,9 @@ logger = logging.getLogger(__name__)
 # console lines are dropped: the build saves its whole log, and every other
 # event (job states, db-changed) is always delivered.
 MAX_PENDING_CONSOLE_LINES = 5000
+
+# Jobs write their own entries, and debug snapshots have a log of their own.
+_LOGGED_ELSEWHERE = {"job", "ai-queue", "target-debug"}
 
 
 def _is_console_line(event: dict) -> bool:
@@ -54,6 +59,8 @@ class EventBus:
         (e.g. events emitted before startup) — those are simply dropped.
         """
         event = {"type": event_type, "data": data}
+        if event_type not in _LOGGED_ELSEWHERE:
+            app_log.write("EVENT", f"{event_type} {app_log.brief(data, 600)}")
         loop = self._loop
         if loop is None:
             return

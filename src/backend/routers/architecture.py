@@ -14,6 +14,7 @@ needed here — ``logic_key`` strings carry column identity.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -30,9 +31,10 @@ router = APIRouter(prefix="/api", tags=["architecture"],
                    dependencies=[Depends(require_token)])
 
 
-def _guard(fn):
+def _guard(fn, lock=nullcontext()):
     try:
-        return fn()
+        with lock:
+            return fn()
     except ProjectError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -109,13 +111,16 @@ def list_models(include_deleted: bool = False,
 def create_model(body: CreateModelBody, state: AppState = Depends(get_state),
                  bus: EventBus = Depends(get_bus)) -> dict:
     def go():
-        state.require_edit()
+        if body.copy_from_id is not None:
+            state.require_table_edit()       # its ports would be lost with the baseline's
+        else:
+            state.require_edit()
         mgr = state.require_arch()
         copy_idx = state.model_index_by_id(body.copy_from_id) if body.copy_from_id is not None else None
         m = mgr.create_model(body.name, body.status, copy_from_index=copy_idx)
         bus.publish("db-changed", {"reason": "model-created", "model_id": m.id})
         return {"id": m.id, "name": m.name, "status": m.status}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.patch("/models/{model_id}")
@@ -165,10 +170,15 @@ def delete_model(model_id: int, state: AppState = Depends(get_state),
                 "Only empty models can be permanently deleted. "
                 "Delete this model's ports first, or soft-delete it instead."
             )
+        elsewhere = db.releases_with_ports_of(m.id) if m.id is not None else []
+        if elsewhere:
+            raise ProjectError(
+                f"This model is empty here, but it has ports in {', '.join(elsewhere[:5])}. "
+                "Soft-delete it instead: then nothing is lost.")
         mgr.hard_delete_model(idx)
         bus.publish("db-changed", {"reason": "model-deleted", "model_id": model_id})
         return {"id": model_id, "deleted": True}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.post("/models/{model_id}/activate")
@@ -312,7 +322,7 @@ def get_columns_editor(state: AppState = Depends(get_state)) -> dict:
 def put_columns(body: PutColumnsBody, state: AppState = Depends(get_state),
                 bus: EventBus = Depends(get_bus)) -> dict:
     from Application_Logic.Logic_Column_Layout import (
-        validate_layout, migrate_rows, diff_layout,
+        validate_layout, diff_layout,
     )
 
     def go():
@@ -344,23 +354,17 @@ def put_columns(body: PutColumnsBody, state: AppState = Depends(get_state),
         result_bindings = ct.rename_name_keyed_bindings(
             _result_bindings(db), renames, [c[0] for c in new_layout])
 
-        # Migrate cell keys across every model (layout is project-global; cells
-        # are per-model and keyed by column name).
-        if renames or removed:
-            for m in mgr.models:
-                if m.id is None:
-                    continue
-                rows = db.get_model_rows(m.id)
-                migrate_rows(rows, renames, removed)
-                db.save_model_rows(m.id, rows)
-
-        db.save_column_layout(new_layout)
+        # The layout is the project's, and cells are keyed by column name: they
+        # follow in every model, release and baseline.
+        db.migrate_columns(new_layout, renames, removed)
+        for m in mgr.models:
+            m.data_cache = None
         db.set_meta(ct.BINDINGS_KEY, ct.dump_bindings(test_bindings))
         db.set_meta(RESULT_BINDINGS_KEY, _json.dumps(result_bindings))
         db.commit()
         bus.publish("db-changed", {"reason": "columns-updated"})
         return _columns_payload(db)
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +392,7 @@ def get_ports(model_id: int,
             "limit": limit,
             "rows": [{"row_index": offset + i, "cells": r} for i, r in enumerate(page)],
         }
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 def _model_name(state: AppState, model_id: int) -> str:
@@ -484,7 +488,7 @@ def patch_port(model_id: int, row_index: int, body: CellUpdate,
         bus.publish("db-changed",
                     {"reason": "port-edited", "model_id": model_id, "row_index": row_index})
         return {"model_id": model_id, "row_index": row_index, "cells": updated}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 class UnlockBody(BaseModel):
@@ -526,7 +530,7 @@ def unlock_port_cell(model_id: int, row_index: int, body: UnlockBody,
                      "row_index": row_index})
         return {"model_id": model_id, "row_index": row_index,
                 "column": body.column, "unlocked": True}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.post("/models/{model_id}/ports")
@@ -549,7 +553,7 @@ def add_port(model_id: int, body: Optional[CellUpdate] = None,
                         _model_name(state, model_id), model_id)
         bus.publish("db-changed", {"reason": "port-added", "model_id": model_id, "row_index": idx})
         return {"model_id": model_id, "row_index": idx, "cells": new_row, "total": len(rows)}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 class BulkAddBody(BaseModel):
@@ -576,7 +580,7 @@ def add_ports_bulk(model_id: int, body: BulkAddBody,
                     {"reason": "ports-imported", "model_id": model_id, "added": len(body.rows)})
         return {"model_id": model_id, "added": len(body.rows),
                 "first_row_index": first, "total": len(rows)}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.delete("/models/{model_id}/ports/{row_index}")
@@ -599,7 +603,7 @@ def delete_port(model_id: int, row_index: int,
                         _model_name(state, model_id), model_id)
         bus.publish("db-changed", {"reason": "port-deleted", "model_id": model_id})
         return {"model_id": model_id, "total": len(rows)}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 # ---------------------------------------------------------------------------
@@ -729,7 +733,7 @@ def commit_state_change(model_id: int, body: StateChangeBody,
             "new_status": body.new_status,
             "ports_changed": changed,
         }
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 # ---------------------------------------------------------------------------

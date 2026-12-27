@@ -16,13 +16,15 @@ From here you can:
 
 | Action | What it does |
 |--------|--------------|
-| **Activate** | Make a release active — the matrix re-matches against that build's symbols |
+| **Activate** | Open a release: the table then shows its ports, of every model |
 | **Add release** | Bring in another ELF as a new release |
 | **Rename / Delete** | Manage the release list |
 | **Symbols…** | Manage the release's symbol files — one per component (see below) |
 | **Map / Import Source** | Attach a C source folder to the release (stored in the project, keyed by release) |
-| **Branch** | Create a new editable release from an existing one |
+| **Branch** | Create a new editable release that starts with the ports of an existing one |
 | **Result column** | Add a per-release validation-result column to the matrix |
+
+**Every release keeps the ports of every model.** When you switch, all models switch together, and your changes stay with the release you made them in. A new release goes on with the current ports. If a model was added later, an older release doesn't say anything about it, and the model keeps its current ports there. If you delete the open release and go on working in the table, your ports are kept as a release named **Kept ports** when you open another one.
 
 Only the active release is held in memory, so projects with many large ELF builds stay responsive. Source is imported **once** and stored inside the `.arch` keyed by release — everywhere that used to need a folder picker (Code Map, Change Log, AI) now just reads from a release dropdown.
 
@@ -43,6 +45,17 @@ Every add, replace, rename and remove is written to the change history. Branches
 ## Baselines
 
 A **baseline** is an immutable snapshot of a release at a point in time — your reference of record. Creating a new release **auto-baselines** the previous one. A baseline is read-only and **write-protected at the database layer** (not just in the UI); **unfreezing** it requires the project master password, and every freeze/unfreeze is recorded in history. When you're viewing a baseline, a banner makes the read-only state clear and offers a one-click way out.
+
+A baseline holds the ports of every model as they were. While one is open, you can't change, import or copy ports. Baselines made with version 3.4 or older hold only the model that was open at that time.
+
+## Projects from older versions
+
+Up to version 3.4, a release stored one list of ports without saying which model it belonged to. When you open such a project for editing, it's converted:
+
+- Each list goes to the model whose ports it clearly matches. **Manage Releases** shows which one was chosen, with a few port names. Check it, because older versions could also put ports into the wrong model. **Right** confirms the choice. To correct it, choose another model and press **Assign**.
+- If it isn't clear, the app asks: choose the model, or **Not needed**. The old lists stay in the project file either way.
+- **Don't use older versions of the app on the project any more.** Update every PC first, and keep a copy of the file. Opening a project to view it doesn't convert it.
+- If ports of one model were shown in another, the missing ones are usually still in one of these lists.
 
 ## Change detection
 

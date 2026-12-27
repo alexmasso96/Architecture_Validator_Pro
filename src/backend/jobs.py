@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+
+from Application_Logic import Logic_App_Log as app_log
 
 from .events import EventBus
 
@@ -69,6 +72,7 @@ class Job:
 
 class JobManager:
     def __init__(self, bus: EventBus, max_workers: int = 4) -> None:
+        self.on_end: Optional[Callable[[Job], None]] = None      # for the app log
         self.bus = bus
         self.executor = ThreadPoolExecutor(max_workers=max_workers,
                                            thread_name_prefix="job")
@@ -127,8 +131,21 @@ class JobManager:
     def _run(self, job: Job, handler: Handler, params: dict) -> None:
         job.status = STATUS_RUNNING
         self._emit(job)
+        began = time.monotonic()
+        said = [0.0, 0]                 # when a step was last written, how many weren't
+        name = f"{job.kind} {job.id[:6]}"
+        app_log.write("JOB", f"{name} starts: {app_log.brief(params)}")
 
         def progress(message: str, percent: Optional[float] = None) -> None:
+            if message != job.message:
+                # Each step with its time says what is slow; one per file is too much.
+                took = time.monotonic() - began
+                if took - said[0] >= 0.5 or said[0] == 0.0:
+                    more = f" (+{said[1]} steps)" if said[1] else ""
+                    app_log.write("JOB", f"{name} {took:7.1f} s{more}  {message}")
+                    said[:] = [took or 0.001, 0]
+                else:
+                    said[1] += 1
             job.message = message
             if percent is not None:
                 job.progress = percent
@@ -145,6 +162,13 @@ class JobManager:
             logger.exception("Job %s (%s) failed", job.id, job.kind)
             job.status = STATUS_FAILED
             job.error = str(e)
+        app_log.write("JOB", f"{name} {job.status} after {time.monotonic() - began:.1f} s, "
+                             f"memory {app_log.memory()}: {job.error or app_log.brief(job.result, 4000)}")
+        if self.on_end is not None and app_log.APP_LOG.on:
+            try:
+                self.on_end(job)
+            except Exception as e:  # noqa: BLE001 — describing it must not fail it
+                app_log.error(f"Describing the result of {job.kind}", e)
         self._emit(job)
 
     def _emit(self, job: Job) -> None:

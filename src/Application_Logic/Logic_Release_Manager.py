@@ -32,6 +32,8 @@ class ReleaseManager:
         self._db = None
         self.releases: List[ReleaseModel] = []
         self.active_release_index: int = -1
+        # The release that activate_release made for ports that were in none.
+        self.kept_as: Optional[str] = None
 
     # ------------------------------------------------------------------
     # DB wiring
@@ -101,9 +103,8 @@ class ReleaseManager:
                     elf_hash=r.elf_hash,
                     is_deleted=int(r.is_deleted),
                     deletion_comment=r.deletion_comment,
-                    sort_order=r.sort_order,
-                    is_active=0
-                )
+                    sort_order=r.sort_order
+                )       # which one is open changes in one step, below
         active = self.get_active_release()
         if active and active.id:
             self._db.set_active_release(active.id)
@@ -131,21 +132,19 @@ class ReleaseManager:
         if release.data_cache is not None:
             return release.data_cache
         if self._db and release.id is not None:
-            rows = self._db.get_release_rows(release.id)
             col_meta = self._db.get_release_column_metadata(release.id)
             results = self._db.get_release_results(release.id)
             linked = self._db.get_release_linked_column(release.id)
-            data = {"rows": rows, "column_metadata": col_meta, "release_results": results}
+            data = {"column_metadata": col_meta, "release_results": results}
             if linked:
                 data["linked_release_column"] = linked
             release.data_cache = data
             return data
-        return {"rows": []}
+        return {}
 
     def _save_data(self, release: ReleaseModel, data: dict):
         release.data_cache = data
         if self._db and release.id is not None:
-            self._db.save_release_rows(release.id, data.get("rows", []))
             col_meta = data.get("column_metadata", {})
             if col_meta:
                 self._db.save_release_column_metadata(release.id, col_meta)
@@ -188,6 +187,9 @@ class ReleaseManager:
         )
 
         active = self.get_active_release()
+        from_baseline = active is not None and active.is_baseline and active.id is not None
+        # The new release goes on from here, so the one it follows keeps its ports.
+        self._keep_ports(active)
 
         # baseline the previous release if requested
         if baseline_previous and active:
@@ -200,7 +202,7 @@ class ReleaseManager:
                 # log here — it would be cloned into the new release by the
                 # subsequent copy_release_history and pollute the snapshot.
 
-        data: dict = {"rows": []}
+        data: dict = {}
         if copy_from_active and active:
             data = copy.deepcopy(self._load_data(active))
             data.pop("database", None)  # strip legacy ELF blob if present
@@ -218,7 +220,13 @@ class ReleaseManager:
                 elf_path=elf_path, elf_hash=elf_hash,
                 sort_order=0
             )
-            self._db.save_release_rows(new_release.id, data.get("rows", []))
+            if from_baseline:
+                # The table shows a baseline. What it doesn't have comes from the
+                # release that was left for it, and isn't empty.
+                self._db.copy_release_models(active.id, new_release.id)
+                self._db.switch_release(active.id, new_release.id)
+            else:
+                self._db.snapshot_release(new_release.id)
             # Snapshot history to new release
             if copy_from_active and active and active.id is not None:
                 self._db.copy_release_history(active.id, new_release.id)
@@ -278,7 +286,9 @@ class ReleaseManager:
                 elf_path=src.elf_path, elf_hash=src.elf_hash,
                 sort_order=0,
             )
-            self._db.save_release_rows(new_release.id, data.get("rows", []))
+            if src.id is not None:
+                self._keep_ports(src if src_index == self.active_release_index else None)
+                self._db.copy_release_models(src.id, new_release.id)
             col_meta = data.get("column_metadata", {})
             if col_meta:
                 self._db.save_release_column_metadata(new_release.id, col_meta)
@@ -299,9 +309,44 @@ class ReleaseManager:
         new_release.sort_order = 0
 
         self.releases.insert(0, new_release)
-        self.active_release_index = 0
-        self.save_registry()
+        if self.active_release_index >= 0:
+            self.active_release_index += 1       # still the one that was open
+        self.activate_release(0)
         return new_release
+
+    def _keep_ports(self, release: Optional[ReleaseModel]) -> None:
+        """Every model's current ports, as the open release's. A baseline has its own."""
+        if self._db and release is not None and release.id is not None and not release.is_baseline:
+            self._db.snapshot_release(release.id)
+
+    def _keep_unsaved(self, target: ReleaseModel) -> ReleaseModel:
+        """No release is open, but there are ports in the table: a release of their own."""
+        name, n = "Kept ports", 1
+        while any(r.name == name for r in self.releases):
+            n += 1
+            name = f"Kept ports {n}"
+        kept = ReleaseModel(
+            name=name, timestamp=datetime.datetime.now().isoformat(), sort_order=len(self.releases),
+            description=f"Ports that belonged to no release when '{target.name}' was opened")
+        kept.id = self._db.create_release(name=name, is_baseline=0, description=kept.description,
+                                          timestamp=kept.timestamp, sort_order=kept.sort_order)
+        self._db.snapshot_release(kept.id)
+        self.releases.append(kept)
+        self.kept_as = name
+        return kept
+
+    def activate_release(self, index: int) -> Optional[ReleaseModel]:
+        """Open a release or baseline: the table then shows its ports, of every model."""
+        if not (0 <= index < len(self.releases)):
+            return None
+        previous, target = self.get_active_release(), self.releases[index]
+        self.kept_as = None
+        if (self._db and previous is None and target.id is not None
+                and self._db.table_would_be_lost(target.id)):
+            previous = self._keep_unsaved(target)
+        if self._db and target.id is not None and (previous is None or previous.id != target.id):
+            self._db.switch_release(previous.id if previous else None, target.id)
+        return self.set_active_release(index)
 
     def log_baseline_event(self, release, frozen: bool):
         """NC-4: record a baseline freeze/unfreeze in the change history so it is
@@ -342,8 +387,12 @@ class ReleaseManager:
 
         ts = datetime.datetime.now().isoformat()
         snapshot_data = {}
+        is_open = src.id is not None and self._db.get_active_release_id() == src.id
+        if not is_open and not any(self._db.release_has_model(src.id, m["id"])
+                                   for m in self._db.get_all_models()):
+            raise ValueError(f"The project doesn't say which ports '{src.name}' has. Open it, "
+                             "check its ports, and freeze it then.")
         if active_model_data:
-            snapshot_data["rows"] = active_model_data.get("rows", [])
             snapshot_data["column_metadata"] = active_model_data.get("column_metadata", {})
             snapshot_data["release_results"] = active_model_data.get("release_results", {})
 
@@ -359,7 +408,10 @@ class ReleaseManager:
         )
         # NC-5: the baseline is created frozen (is_baseline=1); populate its
         # snapshot once via the explicit bypass, then it is DB-write-protected.
-        self._db.save_release_rows(new_id, snapshot_data.get("rows", []), _allow_frozen=True)
+        if is_open:
+            self._db.snapshot_release(new_id, _allow_frozen=True)
+        else:
+            self._db.copy_release_models(src.id, new_id, _allow_frozen=True)
         col_meta = snapshot_data.get("column_metadata", {})
         if col_meta:
             self._db.save_release_column_metadata(new_id, col_meta, _allow_frozen=True)
@@ -397,6 +449,7 @@ class ReleaseManager:
         """Convert a frozen baseline back into an editable release (the inverse of
         create_baseline / Freeze). Flips is_baseline off, logs the NC-4 event, and
         persists. The release's snapshot rows become its live, editable rows."""
+        # (They are in the table already when it's the open one.)
         if not (0 <= index < len(self.releases)):
             raise ValueError("Invalid release index.")
         rel = self.releases[index]
@@ -404,6 +457,8 @@ class ReleaseManager:
             raise ValueError("Release is not a baseline.")
         rel.is_baseline = False
         if self._db and rel.id is not None:
+            if index == self.active_release_index:
+                self._db.fill_from_last(rel.id)
             self._db.update_release(rel.id, is_baseline=0)
             self.log_baseline_event(rel, frozen=False)  # NC-4
             self._db.commit()
@@ -439,7 +494,14 @@ class ReleaseManager:
             self.save_registry()
             return True, "Soft-deleted"
 
+        open_now = self.get_active_release()
+        if (self._db and open_now is not None and open_now.is_baseline
+                and self._db.get_meta("release_rows_last") == str(model.id)):
+            return False, (f"'{open_now.name}' was opened from this release. Open a release "
+                           "first, then delete it.")
         # Permanent delete
+        if self._db and open_now is model:
+            self._db.note_deleted_table()
         if self._db and model.id is not None:
             self._db.delete_release_record(model.id)
             self._db.commit()

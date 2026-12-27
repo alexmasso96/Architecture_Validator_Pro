@@ -244,10 +244,11 @@ class ArchitectureManager:
         if copy_from_index is not None and 0 <= copy_from_index < len(self.models):
             src = self.models[copy_from_index]
             new_model.metadata = copy.deepcopy(src.metadata)
-            if src.data_cache:
-                new_model.data_cache = copy.deepcopy(src.data_cache)
-            elif self._db and src.id is not None:
+            # The database first: ports are edited there, not in the cache.
+            if self._db and src.id is not None:
                 new_model.data_cache = {"rows": self._db.get_model_rows(src.id)}
+            elif src.data_cache:
+                new_model.data_cache = copy.deepcopy(src.data_cache)
         else:
             new_model.data_cache = {"rows": []}
 

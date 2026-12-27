@@ -14,7 +14,7 @@ import pytest
 
 
 @pytest.fixture()
-def creds(tmp_path, monkeypatch):
+def creds(reloaded_modules, tmp_path, monkeypatch):
     """Fresh credential store rooted at a temp dir, reloaded per test."""
     monkeypatch.setenv("ARCHVALIDATOR_CONFIG_DIR", str(tmp_path))
     import Application_Logic.Logic_AI_Credentials as mod

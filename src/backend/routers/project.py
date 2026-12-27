@@ -15,7 +15,9 @@ from Application_Logic.Logic_Crypto import PasswordRequired, PasswordInvalid
 
 from ..deps import get_state
 from ..security import require_token
-from ..state import AppState, ProjectError, MODE_EXCLUSIVE, MODE_VIEW
+from ..state import (
+    AppState, ProjectError, SharedUpgradeNeeded, MODE_EXCLUSIVE, MODE_VIEW,
+)
 
 router = APIRouter(prefix="/api/project", tags=["project"],
                    dependencies=[Depends(require_token)])
@@ -30,6 +32,8 @@ class OpenProjectBody(BaseModel):
     path: str
     mode: str = MODE_EXCLUSIVE     # "exclusive" | "view"
     password: Optional[str] = None
+    # The user agreed that a shared project gets this version's format.
+    convert_shared: bool = False
 
 
 def _guard(fn):
@@ -40,6 +44,9 @@ def _guard(fn):
         raise HTTPException(status_code=401, detail=str(e)) from e
     except PasswordInvalid as e:
         raise HTTPException(status_code=403, detail=str(e)) from e
+    except SharedUpgradeNeeded as e:
+        raise HTTPException(status_code=409, detail={"code": "shared_upgrade",
+                                                     "message": str(e)}) from e
     except ProjectError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -56,7 +63,8 @@ def new_project(body: NewProjectBody, state: AppState = Depends(get_state)) -> d
 def open_project(body: OpenProjectBody, state: AppState = Depends(get_state)) -> dict:
     if body.mode not in (MODE_EXCLUSIVE, MODE_VIEW):
         raise HTTPException(status_code=422, detail=f"Unknown mode: {body.mode}")
-    return _guard(lambda: state.open_project(body.path, body.mode, body.password))
+    return _guard(lambda: state.open_project(body.path, body.mode, body.password,
+                                             convert_shared=body.convert_shared))
 
 
 @router.post("/save")

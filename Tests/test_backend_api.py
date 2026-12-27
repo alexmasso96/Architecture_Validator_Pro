@@ -251,6 +251,7 @@ def test_backend_imports_without_pyqt6():
         return real_import(name, *a, **kw)
 
     import importlib
+    before = {n: m for n, m in sys.modules.items() if n == "backend" or n.startswith("backend.")}
     for mod in ["backend.app", "backend.state", "backend.jobs",
                 "backend.events", "backend.handlers", "backend.security"]:
         sys.modules.pop(mod, None)
@@ -261,3 +262,11 @@ def test_backend_imports_without_pyqt6():
             importlib.import_module(mod)
     finally:
         builtins.__import__ = real_import
+        # The other tests go on with the modules they have.
+        for name in [n for n in sys.modules if n.startswith("backend.") and n not in before]:
+            del sys.modules[name]
+        sys.modules.update(before)
+        for name, module in before.items():
+            if "." in name:
+                parent, _, own = name.rpartition(".")
+                setattr(sys.modules[parent], own, module)

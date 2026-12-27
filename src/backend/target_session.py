@@ -45,7 +45,11 @@ def get_config(state: AppState) -> dict:
         saved = json.loads(raw) if raw else {}
     except ValueError:
         saved = {}
-    return {**DEFAULT_CONFIG, **{k: v for k, v in saved.items() if k in CONFIG_FIELDS}}
+    from .routers.log import log_dir
+    cfg = {**DEFAULT_CONFIG, **{k: v for k, v in saved.items() if k in CONFIG_FIELDS}}
+    # One folder for all logs of this computer (Preferences → Paths).
+    cfg["log_dir"] = log_dir()
+    return cfg
 
 
 def set_config(state: AppState, patch: dict) -> dict:
@@ -55,11 +59,14 @@ def set_config(state: AppState, patch: dict) -> dict:
             cfg[k] = v
     if cfg["kind"] not in ("winidea", "simulator"):
         raise ProjectError(f"Unknown target kind: {cfg['kind']}")
-    cfg["log_dir"] = str(cfg["log_dir"] or "").strip()
-    if patch.get("log_dir") and not TargetLog.start(cfg["log_dir"], "settings", "logging-on"):
-        raise ProjectError(f"Can't write to the log folder: {cfg['log_dir']}")
+    if patch.get("log_dir") is not None:
+        from .routers.log import set_log_dir
+        try:
+            cfg["log_dir"] = set_log_dir(patch["log_dir"])
+        except ValueError as e:
+            raise ProjectError(str(e)) from e
     cfg["test_timeout_s"] = max(5.0, min(float(cfg["test_timeout_s"]), 3600.0))
-    prefs.write_pref(_config_key(state), json.dumps(cfg))
+    prefs.write_pref(_config_key(state), json.dumps({k: v for k, v in cfg.items() if k != "log_dir"}))
     return cfg
 
 

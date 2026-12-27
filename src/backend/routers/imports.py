@@ -20,6 +20,7 @@ browser can't replicate the P10-filter / operation-expansion / path→model logi
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -34,9 +35,10 @@ router = APIRouter(prefix="/api/import", tags=["import"],
                    dependencies=[Depends(require_token)])
 
 
-def _guard(fn):
+def _guard(fn, lock=nullcontext()):
     try:
-        return fn()
+        with lock:
+            return fn()
     except ProjectError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -156,7 +158,7 @@ def import_interface_export(body: InterfaceExportBody,
     from Application_Logic.Logic_Interface_Export import read_file, build_import_data
 
     def go():
-        db = state.require_edit()
+        db = state.require_table_edit()
         mgr = state.require_arch()
         try:
             _columns, rows = read_file(body.file_path)
@@ -198,4 +200,4 @@ def import_interface_export(body: InterfaceExportBody,
             "model_ids": model_ids,
         }
 
-    return _guard(go)
+    return _guard(go, state.ports_lock)

@@ -247,7 +247,7 @@ def test_every_activity_writes_a_file(client, tmp_path, monkeypatch):
     assert r["log_file"] == "" and not folder.exists()                  # off until set
     cfg = client.put("/api/target-tests/config/target", json={"log_dir": str(folder)}).json()
     assert cfg["log_dir"] == str(folder)
-    assert "settings_logging-on.log" in _logs(folder)                  # proves it can be written
+    assert "app.log" in _logs(folder)                  # proves it can be written
 
     assert client.post("/api/target-tests/connection/check").json()["ok"]
     tid = client.post("/api/target-tests", json={"code": SCRIPT}).json()["id"]
@@ -267,7 +267,7 @@ def test_every_activity_writes_a_file(client, tmp_path, monkeypatch):
     client.post("/api/ai/chat", json={"provider_id": "ollama", "model": "m", "live_target": True,
                                       "messages": [{"role": "user", "content": "Is it running?"}]})
     logs = _logs(folder)
-    assert set(logs) == {"settings_logging-on.log", "connection-check.log", "run_TT-0001.log",
+    assert set(logs) == {"app.log", "connection-check.log", "run_TT-0001.log",
                          "ai-connection.log", "ai-answer.log"}
     run = logs["run_TT-0001.log"]
     for part in ("SCRIPT", 'target.write("a", 5)', "CHECK   all passed", "TT-0001: passed",

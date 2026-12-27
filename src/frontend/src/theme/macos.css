@@ -4492,6 +4492,11 @@ button.update-pill:hover {
 .ai-queue-credits { width: 80px; }
 .ai-queue .confirm-ok:disabled { opacity: 0.45; cursor: default; }
 .tci-hook-why { margin: 4px 0; font-size: 11px; color: var(--red); }
+.unassigned-ports { padding: 10px 16px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--v-warn, #d98e00) 10%, transparent); font-size: 12px; max-height: 32vh; overflow-y: auto; }
+.unassigned-ports p { margin: 0 0 8px; }
+.unassigned-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.unassigned-row > span { flex: 1; min-width: 0; }
+.unassigned-row small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hook-import { width: 560px; max-width: 94vw; }
 .hook-import.wide { width: 1100px; height: 80vh; }
 .hook-import p { margin: 0 0 10px; }

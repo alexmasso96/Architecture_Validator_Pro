@@ -807,3 +807,58 @@ def test_password_prompt_doesnt_leave_the_shared_project_locked(tmp_path, monkey
                                               "password": password}, headers=AUTH)
         assert r.status_code == 200, r.text
         assert r.json()["tracked"] is True
+
+
+# -- a worker from before an update ---------------------------------------
+def test_an_older_worker_is_replaced(tmp_path):
+    import threading
+    store = sw.SyncStore(str(tmp_path / "w"))
+    assert not sw.worker_outdated(store) and sw.replace_outdated(store)       # none runs
+    # An older one only wrote its process id.
+    sw.write_json(os.path.join(store.root, sw.PID_FILE), os.getpid())
+    assert sw.worker_outdated(store)
+    assert not sw.replace_outdated(store, wait=0.2)
+    assert not os.path.exists(os.path.join(store.root, sw.QUIT_REQUEST))      # not left for the next
+
+    def older_worker():
+        while not os.path.exists(os.path.join(store.root, sw.QUIT_REQUEST)):
+            time.sleep(0.01)
+        os.remove(os.path.join(store.root, sw.PID_FILE))
+    threading.Thread(target=older_worker).start()
+    assert sw.replace_outdated(store, wait=5)
+    os.remove(os.path.join(store.root, sw.QUIT_REQUEST))
+    assert sw.claim_worker(store) and not sw.worker_outdated(store)
+
+
+def test_one_conflict_copy_for_the_same_work(shared, tmp_path):
+    """Not one at every poll while the project stays open."""
+    store, entry, worker = _user(tmp_path, "bea", shared)
+    _, theirs, other = _user(tmp_path, "alex", shared)
+    _set_prompt(entry["local"], "mine")
+    _set_prompt(theirs["local"], "theirs")
+    engine.push(theirs["local"], shared, "alex")
+    sw.write_json(store.control(entry, sw.SESSION_FILE), {"pid": os.getpid(), "mode": "view"})
+    copies = lambda: [n for n in os.listdir(tmp_path / "nas") if "conflict" in n]
+    for _ in range(3):
+        worker.tick()
+    assert len(copies()) == 1 and store.status(entry)["state"] == sw.STATE_CONFLICT
+    os.remove(store.control(entry, sw.SESSION_FILE))
+    worker.tick()
+    assert len(copies()) == 1 and _prompt(entry["local"]) == "theirs"
+
+
+def test_a_push_that_stopped_at_the_end_is_no_conflict(shared, tmp_path, monkeypatch):
+    store, entry, worker = _user(tmp_path, "alex", shared)
+    _set_prompt(entry["local"], "mine")
+
+    def stops(*a):
+        raise engine.SyncError("the share is gone")
+    monkeypatch.setattr(engine, "_finish_push", stops)
+    with pytest.raises(engine.SyncError):
+        engine.push(entry["local"], shared, "alex")
+    monkeypatch.undo()
+    engine.restore_dirty_flags(entry["local"])
+    worker.tick()
+    assert store.status(entry)["state"] != sw.STATE_CONFLICT
+    assert not [n for n in os.listdir(tmp_path / "nas") if "conflict" in n]
+    assert _prompt(entry["local"]) == "mine"

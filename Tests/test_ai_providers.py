@@ -14,7 +14,7 @@ import pytest
 
 
 @pytest.fixture()
-def env(tmp_path, monkeypatch):
+def env(reloaded_modules, tmp_path, monkeypatch):
     """Credential store in a temp dir + freshly reloaded providers module."""
     monkeypatch.setenv("ARCHVALIDATOR_CONFIG_DIR", str(tmp_path))
     import Application_Logic.Logic_AI_Credentials as creds
@@ -106,7 +106,8 @@ def test_gemini_build_request(env):
     url, headers, body = p.build_request(
         [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}],
         "gemini-2.0-flash", "system text")
-    assert url.endswith("gemini-2.0-flash:generateContent?key=G-KEY")
+    assert url.endswith("gemini-2.0-flash:generateContent")
+    assert headers["x-goog-api-key"] == "G-KEY"
     assert body["systemInstruction"]["parts"][0]["text"] == "system text"
     # assistant role maps to 'model'
     assert body["contents"][0]["role"] == "user"

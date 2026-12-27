@@ -190,6 +190,7 @@ def test_triggers_are_added_in_one_transaction(team, tmp_path, monkeypatch):
     conn.set_trace_callback(seen.append)
     sections.install_triggers(conn)
     conn.close()
+    seen = [s for s in seen if not s.strip().startswith("SELECT")]
     assert seen[0].strip().startswith("BEGIN") and seen[-1].strip().startswith("COMMIT")
     assert sum(s.strip().startswith("COMMIT") for s in seen) == 1
     assert sum(s.strip().startswith("CREATE TRIGGER") for s in seen) > 90
@@ -542,3 +543,202 @@ def test_encrypted_values_sync_without_the_password(tmp_path):
     db.set_block_cipher(cipher)
     assert db.get_meta("ai_prompt") == "changed secret"
     db.close()
+
+
+# -- a new project format --------------------------------------------------
+def _make_old(path):
+    """What an app of format 5 left on the share."""
+    conn = sqlite3.connect(path)
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND "
+                                "(tbl_name LIKE 'release_model%' OR name='guard_older_app')").fetchall():
+        conn.execute(f"DROP TRIGGER {name}")
+    for table in ("release_model_rows", "release_models"):
+        conn.execute(f"DROP TABLE {table}")
+    conn.execute("UPDATE project_meta SET value='5' WHERE key='schema_version'")
+    conn.commit()
+    conn.close()
+
+
+def _old_share(team):
+    _make_old(team.remote)
+    manifest = engine.read_manifest(team.remote)
+    engine._write_manifest(team.remote, {**manifest, "schema_version": 5})
+    for local in (team.a, team.b):
+        os.remove(local)
+        engine.clone(team.remote, local)
+
+
+def _open(path):
+    db = ProjectDatabase()
+    db.open(path)
+    return db
+
+
+def test_an_older_shared_copy_is_upgraded_with_the_first_push(team):
+    _old_share(team)
+    db = _open(team.a)                                     # upgrades the local copy
+    mid = db.get_all_models()[0]["id"]
+    db.save_release_model_rows(team.r2, mid, [{"x": {"text": "1"}}])
+    db.commit()
+    db.close()
+    engine.push(team.a, team.remote, "alex")
+    assert engine.read_manifest(team.remote)["schema_version"] == sections_version()
+    assert engine.read_manifest(team.remote).get("writing") is None
+    db = _open(team.b)
+    db.close()
+    engine.pull(team.b, team.remote)
+    db = _open(team.b)
+    assert db.get_release_model_rows(team.r2, mid) == [{"x": {"text": "1"}}]
+    db.close()
+
+
+def sections_version():
+    from Application_Logic.Logic_Database import DB_SCHEMA_VERSION
+    return DB_SCHEMA_VERSION
+
+
+def test_an_older_shared_copy_can_be_read_as_it_is(team):
+    _old_share(team)
+    team.set_code_map(team.b, team.r1, "map")
+    engine.push(team.b, team.remote, "bea")                # left from before the update
+    assert engine.read_manifest(team.remote)["schema_version"] == 5
+    db = _open(team.a)
+    db.close()
+    team.write(team.a, "UPDATE sync_sections SET dirty=0")
+    engine.pull(team.a, team.remote)
+    assert team.query(team.a, "SELECT COUNT(*) FROM release_code_maps")[0][0] == 1
+
+
+def _convert(team, path):
+    """The updated app opened the project for editing: ports of both releases."""
+    db = _open(path)
+    mid = db.get_all_models()[0]["id"]
+    for rid, n in ((team.r1, 6), (team.r2, 8)):
+        db.save_release_model_rows(rid, mid, [{"x": {"text": str(i)}} for i in range(n)])
+    db.set_meta("release_rows_converted", "1")
+    db.commit()
+    db.close()
+
+
+def _ports(team, path):
+    return dict(team.query(path, "SELECT release_id, COUNT(*) FROM release_model_rows GROUP BY 1"))
+
+
+def _both(team):
+    return {team.r1: 6, team.r2: 8}
+
+
+def test_a_pull_before_the_app_opened_the_project(team):
+    """The usual order: the app is updated, and its Sync Worker pulls first."""
+    _old_share(team)
+    _convert(team, team.a)
+    engine.push(team.a, team.remote, "alex")
+    engine.pull(team.b, team.remote)
+    assert _ports(team, team.b) == _both(team)
+    assert engine.local_state(team.b)["dirty"] == 0
+    team.write(team.b, "DELETE FROM release_model_rows WHERE release_id=? AND row_index=0", team.r1)
+    engine.push(team.b, team.remote, "bea")                # its triggers are there too
+    engine.pull(team.a, team.remote)
+    assert _ports(team, team.a) == {team.r1: 5, team.r2: 8}
+
+
+def test_only_looking_at_an_older_project_is_no_edit(team):
+    _old_share(team)
+    db = ProjectDatabase()
+    db.open(team.b, upgrade=False)
+    db.close()
+    assert engine.local_state(team.b)["dirty"] == 0
+
+
+@pytest.mark.parametrize("when", ["before", "during", "after"])
+def test_a_stopped_upgrade_is_done_again(team, monkeypatch, when):
+    _old_share(team)
+    _convert(team, team.a)
+    before = engine.read_manifest(team.remote)["revision"]
+    real = engine._give_format
+
+    def stops(conn):
+        if when == "after":
+            real(conn)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def never(*a):
+        raise sqlite3.OperationalError("disk I/O error")
+    if when == "before":
+        monkeypatch.setattr(engine, "_upgrade_shared", never)
+    else:
+        monkeypatch.setattr(engine, "_give_format", stops)
+    with pytest.raises(engine.SyncError):
+        engine.push(team.a, team.remote, "alex")
+    manifest = engine.read_manifest(team.remote)
+    assert manifest.get("writing") is None
+    # Others see that the shared copy moved on, before they take any edits.
+    assert (manifest["revision"] > before) == (when != "before")
+    assert manifest["schema_version"] == (sections_version() if when == "after" else 5)
+    monkeypatch.undo()
+    engine.restore_dirty_flags(team.a)
+    engine.settle(team.a, team.remote, "alex")
+    assert engine.local_state(team.a)["base"] == manifest["revision"]
+    assert engine.local_state(team.a)["dirty"]             # nothing was sent yet
+    engine.push(team.a, team.remote, "alex")
+    assert engine.read_manifest(team.remote)["schema_version"] == sections_version()
+    assert _ports(team, team.remote) == _both(team)
+    engine.pull(team.b, team.remote)
+    assert _ports(team, team.b) == _both(team)
+
+
+def test_an_older_worker_published_a_converted_project(team):
+    """It sends the format number and leaves out the tables it doesn't know."""
+    _old_share(team)
+    _convert(team, team.a)
+    team.write(team.a, "UPDATE sync_sections SET dirty=0")
+    team.write(team.remote, "UPDATE project_meta SET value=? WHERE key='schema_version'",
+               str(sections_version()))
+    manifest = engine.read_manifest(team.remote)
+    engine._write_manifest(team.remote, {**manifest, "schema_version": sections_version(),
+                                         "revision": manifest["revision"] + 1})
+    for path in (team.remote, team.a):
+        team.write(path, "UPDATE project_meta SET value=? WHERE key=?", str(manifest["revision"] + 1),
+                   engine.META_REVISION if path == team.remote else engine.META_BASE)
+    # Nobody takes it for complete.
+    with pytest.raises(engine.SyncError, match="isn't complete"):
+        engine.pull(team.b, team.remote)
+    with pytest.raises(engine.SyncError, match="isn't complete"):
+        engine.clone(team.remote, str(team.tmp / "c.arch"))
+    # The next save where it was converted repairs it, without any edit.
+    engine.push(team.a, team.remote, "alex")
+    assert _ports(team, team.remote) == _both(team)
+    engine.pull(team.b, team.remote)
+    assert _ports(team, team.b) == _both(team)
+
+
+def test_a_download_during_the_upgrade_isnt_accepted(team, monkeypatch):
+    _old_share(team)
+    _convert(team, team.a)
+    real = engine.copy_file
+
+    def slow(source, target, progress=None):
+        real(source, target, progress)
+        monkeypatch.setattr(engine, "copy_file", real)
+        monkeypatch.setattr(engine, "_elf_differs", lambda c: 1 / 0)       # stops after the upgrade
+        with pytest.raises(ZeroDivisionError):
+            engine.push(team.a, team.remote, "alex")
+        monkeypatch.undo()
+    monkeypatch.setattr(engine, "copy_file", slow)
+    with pytest.raises(engine.SyncError, match="changed during"):
+        engine.clone(team.remote, str(team.tmp / "c.arch"))
+
+
+def test_a_project_from_before_sharing_existed_stays_as_it_is(team):
+    _old_share(team)
+    path = str(team.tmp / "nas" / "ancient.arch")
+    os.replace(team.remote, path)
+    conn = sqlite3.connect(path)
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("DROP TABLE sync_sections")
+    conn.commit()
+    conn.close()
+    with pytest.raises(engine.SyncBlocked, match="Open it for editing"):
+        engine.adopt_remote(path, "alex")
+    assert team.query(path, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'") == [(0,)]

@@ -103,9 +103,10 @@ def test_copy_release_history_keeps_chain_valid(db):
 def test_frozen_baseline_blocks_row_writes(db):
     from Application_Logic.Logic_Database import BaselineLockedError
     rid = db.create_release("BL", is_baseline=1)
+    mid = db.create_model("M")
     assert db.is_release_frozen(rid) is True
     with pytest.raises(BaselineLockedError):
-        db.save_release_rows(rid, [{"x": 1}])
+        db.save_release_model_rows(rid, mid, [{"x": 1}])
     with pytest.raises(BaselineLockedError):
         db.save_release_results(rid, {"c": []})
     with pytest.raises(BaselineLockedError):
@@ -114,23 +115,25 @@ def test_frozen_baseline_blocks_row_writes(db):
 
 def test_frozen_baseline_allows_creation_bypass_then_blocks(db):
     rid = db.create_release("BL", is_baseline=1)
-    db.save_release_rows(rid, [{"x": 1}], _allow_frozen=True)   # creation path
-    assert db.get_release_rows(rid) == [{"x": 1}]
+    mid = db.create_model("M")
+    db.save_release_model_rows(rid, mid, [{"x": 1}], _allow_frozen=True)   # creation path
+    assert db.get_release_model_rows(rid, mid) == [{"x": 1}]
     from Application_Logic.Logic_Database import BaselineLockedError
     with pytest.raises(BaselineLockedError):
-        db.save_release_rows(rid, [{"x": 2}])                   # normal edit blocked
+        db.save_release_model_rows(rid, mid, [{"x": 2}])                   # normal edit blocked
 
 
 def test_unfrozen_release_is_writable(db):
     rid = db.create_release("R", is_baseline=0)
-    db.save_release_rows(rid, [{"x": 1}])      # not frozen -> allowed
+    mid = db.create_model("M")
+    db.save_release_model_rows(rid, mid, [{"x": 1}])      # not frozen -> allowed
     db.update_release(rid, is_baseline=1)
     from Application_Logic.Logic_Database import BaselineLockedError
     with pytest.raises(BaselineLockedError):
-        db.save_release_rows(rid, [{"x": 2}])
+        db.save_release_model_rows(rid, mid, [{"x": 2}])
     db.update_release(rid, is_baseline=0)       # unfreeze
-    db.save_release_rows(rid, [{"x": 3}])       # editable again
-    assert db.get_release_rows(rid) == [{"x": 3}]
+    db.save_release_model_rows(rid, mid, [{"x": 3}])       # editable again
+    assert db.get_release_model_rows(rid, mid) == [{"x": 3}]
 
 
 # ---------------------------------------------------------------------------
@@ -195,14 +198,15 @@ def test_flush_active_release_preserves_unsaved_edits(tmp_path):
     path = str(tmp_path / "rel.arch")
     d = ProjectDatabase(); d.open(path)
     mgr = ReleaseManager(path); mgr.set_db(d)
-    a = mgr.create_release("A")
-    b = mgr.create_release("B")           # B active; A at index 1
-    mgr.set_active_release(1)             # make A active
-    mgr.get_active_release().data_cache = {"rows": [{"port": "P1"}]}
-    mgr.flush_active_release_data()       # the M fix: persist before switching
-    mgr.set_active_release(0)             # switch to B (nulls A's cache)
-    mgr.set_active_release(1)             # back to A -> reloads from DB
-    assert mgr.get_active_release().data_cache.get("rows") == [{"port": "P1"}]
+    mid = d.create_model("M", "In Work")
+    mgr.create_release("A")
+    mgr.create_release("B")               # B active; A at index 1
+    mgr.activate_release(1)               # make A active
+    d.save_model_rows(mid, [{"port": "P1"}])
+    mgr.activate_release(0)               # switch to B: A's edit is kept with A
+    assert d.get_model_rows(mid) == []
+    mgr.activate_release(1)               # back to A
+    assert d.get_model_rows(mid) == [{"port": "P1"}]
     d.close()
 
 

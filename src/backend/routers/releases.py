@@ -10,6 +10,7 @@ but are filtered out of the source/release pickers (``selectable``). Baseline
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -25,9 +26,10 @@ router = APIRouter(prefix="/api/releases", tags=["releases"],
                    dependencies=[Depends(require_token)])
 
 
-def _guard(fn):
+def _guard(fn, lock=nullcontext()):
     try:
-        return fn()
+        with lock:
+            return fn()
     except ProjectError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -161,13 +163,11 @@ def release_lineage(state: AppState = Depends(get_state)) -> dict:
         db = state.require_open()
         active = rm.get_active_release()
         active_id = active.id if active else None
-        # Flush the active release's in-memory edits so its row_count is current.
-        rm.flush_active_release_data()
         grid = _compute_grid(rm.releases)
         nodes = []
         for r in rm.releases:
             gx, gy = grid.get(r.id, (0, 0))
-            row_count = len(db.get_release_rows(r.id)) if r.id is not None else 0
+            row_count = db.count_release_ports(r.id) if r.id is not None else 0
             nodes.append({
                 "id": r.id,
                 "name": r.name,
@@ -205,9 +205,10 @@ def list_releases(include_deleted: bool = False,
 
 @router.post("")
 def create_release(body: CreateReleaseBody, state: AppState = Depends(get_state),
-                   bus: EventBus = Depends(get_bus)) -> dict:
+                   bus: EventBus = Depends(get_bus), jobs: JobManager = Depends(get_jobs)) -> dict:
     def go():
         state.require_edit()
+        _refuse_while_ports_change(jobs)
         rm = state.require_releases()
         try:
             r = rm.create_release(
@@ -217,50 +218,73 @@ def create_release(body: CreateReleaseBody, state: AppState = Depends(get_state)
             )
         except ValueError as e:
             raise ProjectError(str(e)) from e
+        for model in state.require_arch().models:
+            model.data_cache = None
         bus.publish("db-changed", {"reason": "release-created", "release_id": r.id})
         return {"id": r.id, "name": r.name}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
+
+
+# Jobs that write ports into the table. One that is still running after a switch
+# would write the old release's ports into the new one.
+_WRITES_PORTS = {"fuzzy_rematch", "run_calltree_tests", "import_source", "import_symbols", "parse_elf"}
+
+
+def _refuse_while_ports_change(jobs: JobManager) -> None:
+    if _WRITES_PORTS & set(jobs.running_kinds()):
+        raise ProjectError("An import, re-match or test is still changing the ports. "
+                           "Wait until it's finished.")
 
 
 @router.post("/{release_id}/activate")
 def activate_release(release_id: int, state: AppState = Depends(get_state),
-                     bus: EventBus = Depends(get_bus)) -> dict:
-    """Activate a release/baseline AND swap the table data to match.
+                     bus: EventBus = Depends(get_bus), jobs: JobManager = Depends(get_jobs)) -> dict:
+    """Open a release or baseline. The table holds the open release's ports, so
+    every model's are kept for the release that is left, and the target's are put
+    in the table (ProjectDatabase.switch_release)."""
+    def go():
+        state.require_edit()
+        _refuse_while_ports_change(jobs)
+        rm = state.require_releases()
+        rm.activate_release(state.release_index_by_id(release_id))
+        for model in state.require_arch().models:
+            model.data_cache = None            # read again from the table
+        bus.publish("db-changed", {"reason": "release-activated", "release_id": release_id})
+        return {**state.status(), "kept_as": rm.kept_as}
+    return _guard(go, state.ports_lock)
 
-    The React table reads architecture_rows (per active model); releases store
-    their snapshot in release_rows. Activation must move the data so the grid
-    actually reflects the chosen release:
-      1. Flush the active model's current rows back into the *previous* active
-         release's snapshot (skipped if that release is a frozen baseline).
-      2. Load the *target* release's snapshot into the active model's
-         architecture_rows verbatim. The snapshot is authoritative — seeding a
-         release from the working set happens at create time (copy_from_active),
-         not here.
-    """
+
+# ---------------------------------------------------------------------------
+# Ports of releases saved by older versions (Logic_Release_Rows)
+# ---------------------------------------------------------------------------
+@router.get("/unassigned-ports")
+def unassigned_ports(state: AppState = Depends(get_state)) -> dict:
+    """Releases whose ports an older version stored without saying of which model."""
+    from Application_Logic.Logic_Release_Rows import unassigned
+    return _guard(lambda: {"releases": unassigned(state.require_open())})
+
+
+class AssignPortsBody(BaseModel):
+    model_id: Optional[int] = None       # None: they aren't needed
+    replace: bool = False                # in place of ports the release has of the model
+
+
+@router.post("/{release_id}/assign-ports")
+def assign_ports(release_id: int, body: AssignPortsBody, state: AppState = Depends(get_state),
+                 bus: EventBus = Depends(get_bus)) -> dict:
+    from Application_Logic.Logic_Release_Rows import assign, unassigned
+
     def go():
         db = state.require_edit()
-        rm = state.require_releases()
-        mgr_a = state.require_arch()
-        idx = state.release_index_by_id(release_id)
-
-        prev = rm.get_active_release()
-        target = rm.releases[idx]
-        model = mgr_a.get_active_model()
-
-        if model is not None and model.id is not None and (prev is None or prev.id != target.id):
-            # 1. Flush working rows → previous release snapshot.
-            if prev is not None and prev.id is not None and not prev.is_baseline:
-                db.save_release_rows(prev.id, db.get_model_rows(model.id))
-            # 2. Load target snapshot → working rows (verbatim, even if empty).
-            db.save_model_rows(model.id, db.get_release_rows(target.id))
-            # Drop the stale in-memory cache so non-API readers reload from DB.
-            model.data_cache = None
-
-        rm.set_active_release(idx)
-        db.commit()
-        bus.publish("db-changed", {"reason": "release-activated", "release_id": release_id})
-        return state.status()
-    return _guard(go)
+        if body.model_id is not None:
+            state.model_index_by_id(body.model_id)
+        try:
+            assign(db, release_id, body.model_id, body.replace)
+        except ValueError as e:
+            raise ProjectError(str(e)) from e
+        bus.publish("db-changed", {"reason": "release-ports-assigned", "release_id": release_id})
+        return {"releases": unassigned(db)}
+    return _guard(go, state.ports_lock)
 
 
 @router.patch("/{release_id}")
@@ -292,7 +316,7 @@ def delete_release(release_id: int, comment: str = "",
             raise ProjectError(msg)
         bus.publish("db-changed", {"reason": "release-deleted", "release_id": release_id})
         return {"id": release_id, "result": msg}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.post("/{release_id}/restore")
@@ -313,20 +337,23 @@ def restore_release(release_id: int, state: AppState = Depends(get_state),
 @router.post("/{release_id}/branch")
 def branch_release(release_id: int, body: BranchReleaseBody,
                    state: AppState = Depends(get_state),
-                   bus: EventBus = Depends(get_bus)) -> dict:
+                   bus: EventBus = Depends(get_bus), jobs: JobManager = Depends(get_jobs)) -> dict:
     def go():
         state.require_edit()
+        _refuse_while_ports_change(jobs)
         rm = state.require_releases()
         idx = state.release_index_by_id(release_id)
         try:
             r = rm.branch_release(idx, body.name, description=body.description)
         except ValueError as e:
             raise ProjectError(str(e)) from e
+        for model in state.require_arch().models:
+            model.data_cache = None            # the table shows the branch now
         bus.publish("db-changed", {"reason": "release-branched",
                                    "release_id": r.id, "parent_release_id": release_id})
         return {"id": r.id, "name": r.name,
                 "parent_release_name": r.parent_release_name}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.post("/{release_id}/result-column")
@@ -381,9 +408,11 @@ def unfreeze_release(release_id: int, state: AppState = Depends(get_state),
             r = rm.unfreeze_baseline(idx)
         except ValueError as e:
             raise ProjectError(str(e)) from e
+        for model in state.require_arch().models:
+            model.data_cache = None
         bus.publish("db-changed", {"reason": "release-unfrozen", "release_id": release_id})
         return {"id": r.id, "name": r.name, "is_baseline": r.is_baseline}
-    return _guard(go)
+    return _guard(go, state.ports_lock)
 
 
 @router.post("/{release_id}/source")

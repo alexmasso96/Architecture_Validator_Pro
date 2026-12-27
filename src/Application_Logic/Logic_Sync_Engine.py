@@ -170,10 +170,88 @@ def clear_interrupted_write(remote: str) -> None:
     _write_manifest(remote, fresh)
 
 
+def is_older(manifest: dict) -> bool:
+    """Whether the shared copy still has an older app's format."""
+    return int(manifest.get("schema_version") or 0) < DB_SCHEMA_VERSION
+
+
 def _check_schema(manifest: dict) -> None:
-    if manifest.get("schema_version") != DB_SCHEMA_VERSION:
-        raise SyncBlocked("App versions disagree on the project format. Update the "
-                          "app on every PC.")
+    """An older shared copy can be read. It's upgraded with the first push."""
+    if int(manifest.get("schema_version") or 0) > DB_SCHEMA_VERSION:
+        raise SyncBlocked("The shared project was saved by a newer version of the app. "
+                          "Update the app on this PC.")
+
+
+def _check_complete(conn) -> None:
+    """A copy that says it has this format, but lacks its tables: an older Sync
+    Worker published a converted project without them. Reading it as it is would
+    look like all is well, and lose the ports of every release but the open one."""
+    if (int(_meta(conn, "schema_version", 0)) >= DB_SCHEMA_VERSION
+            and sections.missing_tables(conn)):
+        raise SyncError("The shared copy isn't complete, because an older version of the app "
+                        "published it. Saving the project on the PC where it was converted "
+                        "repairs it.")
+
+
+def _give_format(conn) -> None:
+    """Gives a database this app's tables, triggers and format version."""
+    from .Logic_Database import ProjectDatabase, _TxnSerializedConnection
+    db = ProjectDatabase()
+    db._conn = _TxnSerializedConnection(conn)
+    db._create_schema()
+    sections.install_triggers(conn)
+
+
+def _upgrade_shared(remote: str, revision: int, push_id: str) -> None:
+    """Gives the shared copy this app's format. Only while the edit lock is ours.
+
+    It's a revision of its own, and the number comes first. Whatever stops this
+    halfway, an older app then sees that the shared copy moved on before it takes
+    any edits, and a download that ran meanwhile isn't accepted."""
+    conn = _connect(remote, shared=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _set_meta(conn, META_REVISION, revision)
+        _set_meta(conn, META_LAST_PUSH, push_id)
+        conn.execute("COMMIT")
+        _give_format(conn)
+    finally:
+        conn.close()
+
+
+def _manifest_of(remote: str, username: str) -> dict:
+    conn = _connect(remote, shared=True)
+    try:
+        return _manifest_for(conn, int(_meta(conn, META_REVISION, 0)), username)
+    finally:
+        conn.close()
+
+
+def _raise_format(conn, remote: str, manifest: dict, username: str) -> dict:
+    """Upgrades the shared copy ahead of a push from ``conn``, the local copy, which
+    is then based on it. Returns the new manifest. If it stops halfway, the next
+    push recognizes its own work by the push id, as after any stopped push."""
+    revision, push_id = manifest["revision"] + 1, uuid.uuid4().hex
+    conn.execute("UPDATE sync_sections SET dirty=? WHERE dirty=?", (DIRTY_YES, DIRTY_PUSHING))
+    # The new tables are empty over there, also if an older worker marked them as sent.
+    conn.execute("INSERT INTO sync_sections (scope, section, revision, dirty) "
+                 "SELECT DISTINCT 'release:' || release_id, 'Table', 0, 1 FROM release_models WHERE 1 "
+                 "ON CONFLICT(scope, section) DO UPDATE SET dirty=1")
+    _set_meta(conn, META_PENDING_PUSH, push_id)
+    _begin_write(remote, manifest, username)
+    try:
+        _upgrade_shared(remote, revision, push_id)
+    except Exception:
+        try:
+            _write_manifest(remote, _manifest_of(remote, username))
+        except (SyncError, OSError, sqlite3.Error):
+            pass        # The share is gone. "writing" is cleared once it's back.
+        raise
+    fresh = _manifest_of(remote, username)
+    _write_manifest(remote, fresh)
+    _set_meta(conn, META_BASE, revision)
+    conn.execute("DELETE FROM project_meta WHERE key=?", (META_PENDING_PUSH,))
+    return fresh
 
 
 # ----------------------------------------------------------------------
@@ -193,7 +271,8 @@ def _sync_table(conn, table: sections.Table, scope_id, src: str = "src") -> tupl
     name = table.name
     columns, keys = _columns(conn, name, "main")
     src_columns = set(_columns(conn, name, src)[0])
-    columns = [c for c in columns if c in src_columns]
+    if not src_columns:
+        return 0, 0                  # it's older, and has nothing to say about this table
     compare = ["content_hash"] if "content_hash" in columns else [
         c for c in columns if c not in keys]
     join = " AND ".join(f"d.{c} IS s.{c}" for c in keys)
@@ -201,6 +280,13 @@ def _sync_table(conn, table: sections.Table, scope_id, src: str = "src") -> tupl
     params = () if scope_id is None else (scope_id,)
 
     src_filter = (table.filter.format(a="s", db=src) if table.filter else "1=1")
+    if not columns:
+        # Never leave something out silently: the section would count as synced.
+        if conn.execute(f"SELECT 1 FROM {src}.{name} s WHERE {src_filter} LIMIT 1", params).fetchone():
+            raise SyncError(f"The other copy is from an older version of the app and can't hold "
+                            f"everything ({name}).")
+        return 0, 0
+    columns = [c for c in columns if c in src_columns]
     dst_filter = (table.filter.format(a="d", db="main") if table.filter else "1=1")
     changed = (f"FROM {src}.{name} s WHERE {src_filter} AND NOT EXISTS "
                f"(SELECT 1 FROM main.{name} d WHERE {same})")
@@ -351,6 +437,9 @@ def adopt_remote(remote: str, username: str, progress: Optional[Callable] = None
     _leave_wal_mode(remote, progress)
     conn = _connect(remote, shared=True)
     try:
+        if "sync_sections" not in sections.tables_of(conn):
+            raise SyncBlocked("This project is from an old version of the app. Open it for "
+                              "editing in the app once, then add it again.")
         sections.install_triggers(conn)
         revision = int(_meta(conn, META_REVISION, 0)) or 1
         _set_meta(conn, META_REVISION, revision)
@@ -378,6 +467,7 @@ def clone(remote: str, local: str, only_if_missing: bool = False,
         _stable(remote, before)
         conn = _connect(temp)
         try:
+            _check_complete(conn)
             sections.install_triggers(conn)
             _set_meta(conn, META_BASE, _meta(conn, META_REVISION, 1))
             conn.execute("UPDATE sync_sections SET dirty=0")
@@ -415,6 +505,36 @@ def _elf_differs(conn) -> bool:
 
 def _names(conn, db: str) -> dict:
     return dict(conn.execute(f"SELECT id, name FROM {db}.releases").fetchall())
+
+
+def _lacks_tables(remote: str) -> bool:
+    conn = _connect(remote, shared=True)
+    try:
+        return bool(sections.missing_tables(conn))
+    finally:
+        conn.close()
+
+
+def settle(local: str, remote: str, username: str) -> None:
+    """Completes a push that stopped after the shared copy had it. Until then the
+    copy looks like someone else's newer one. Only while nobody else can publish."""
+    conn = _connect(local)
+    try:
+        pending = _meta(conn, META_PENDING_PUSH)
+        if not pending:
+            return
+        shared = _connect(remote, shared=True)
+        try:
+            if _meta(shared, META_LAST_PUSH) != pending:
+                return
+            revision = int(_meta(shared, META_REVISION, 0))
+        finally:
+            shared.close()
+        _finish_push(conn, remote, revision, username)
+    except sqlite3.DatabaseError as e:
+        raise SyncError(f"The last push couldn't be completed: {e}") from e
+    finally:
+        conn.close()
 
 
 def _finish_push(local_conn, remote: str, revision: int, username: str) -> None:
@@ -485,6 +605,12 @@ def _push(local: str, remote: str, username: str, still_ours: Callable[[], bool]
             raise SyncConflict(
                 f"The shared copy is at revision {manifest['revision']}, "
                 f"and this copy is based on {base}.")
+        # Not for edits left from before this app was updated: the user agrees to
+        # the new format when opening the project, and the local copy has it then.
+        if (int(_meta(conn, "schema_version", 0)) == DB_SCHEMA_VERSION
+                and (is_older(manifest) or _lacks_tables(remote))):
+            manifest = _raise_format(conn, remote, manifest, username)
+            base = manifest["revision"]
 
         # Edits made during the push set dirty back to 1, so they aren't lost.
         conn.execute("UPDATE sync_sections SET dirty=? WHERE dirty=?",
@@ -600,9 +726,22 @@ def pull(local: str, remote: str) -> dict:
     if manifest.get("writing"):
         raise SyncError(f"{manifest['writing']} is publishing. Trying again shortly.")
 
+    if not is_older(manifest):
+        shared = _connect(remote, shared=True)
+        try:
+            _check_complete(shared)
+        finally:
+            shared.close()
+
     conn = _connect(local)
     report: list = []
     try:
+        if not is_older(manifest) and (
+                int(_meta(conn, "schema_version", 0)) < DB_SCHEMA_VERSION
+                or sections.missing_tables(conn)):
+            # This PC's app was just updated, and hasn't opened the project yet.
+            _give_format(conn)
+            conn.execute("UPDATE sync_sections SET dirty=0")     # nobody's edits
         conn.execute("ATTACH DATABASE ? AS src", (_shared_uri(remote, mode="ro"),))
         conn.execute("BEGIN IMMEDIATE")
         try:

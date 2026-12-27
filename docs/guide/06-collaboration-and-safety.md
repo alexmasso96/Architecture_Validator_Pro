@@ -39,6 +39,20 @@ The log is **release-scoped**, obfuscated at rest, and protected by an **append-
 
 ---
 
+## Logs
+
+When something is slow or goes wrong, a log shows why. Set a **log folder** in **Preferences → Paths**. From then on, the app writes text files into a folder per day:
+
+| File | What's in it |
+|---|---|
+| `…_app.log` | One per start of the app: what you clicked, every request with its duration, every import and test with its steps, errors, and moments when the window didn't react. It also describes the project: ports, symbols and source per release, how well the ports match, and what the Code Map and the Test columns found. |
+| `…_ai_<model>.log` | One per AI answer: the instructions, the conversation, each lookup with its result, and the answer. |
+| The others | Everything sent to winIDEA: see [Target Tests](15-target-tests.md#logs). |
+
+Send the day's folder along when you report a problem. The files aren't encrypted. They hold names, paths, your changes and code the AI read. Passwords and keys are left out, but look through the files before you give them to someone. Use a folder on your own disk. If the folder can't be reached for a while, the app keeps the entries and writes them later; **Preferences → Paths** says so. The setting is for this computer and all projects. Empty it to stop logging.
+
+---
+
 That's the core tour. The next chapters cover the AI, Code Map, Change Log, and Test Injection views. 🎉
 
 [← Test Design](05-test-case-design.md) · [Guide home](README.md) · [Next: AI Test Generation →](07-ai-test-generation.md)

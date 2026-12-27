@@ -159,7 +159,7 @@ Then choose that folder as the **winIDEA folder**.
 
 ## Logs
 
-Set a **Target Tests log folder** in **Preferences → Paths** to record what happens. Each connection check, run, debug session and AI answer then writes a text file into a folder per day:
+Set a **log folder** in **Preferences → Paths** to record what happens. It's the same folder as for the [app's own log](06-collaboration-and-safety.md#logs). Each connection check, run, debug session and AI answer then writes a text file into a folder per day:
 
 | File | What's in it |
 |---|---|

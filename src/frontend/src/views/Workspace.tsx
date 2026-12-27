@@ -12,6 +12,7 @@ import {
   type ResolvedColumn,
 } from "../columns";
 import { Sidebar } from "../components/Sidebar";
+import { keptMessage } from "../components/UnassignedPorts";
 import { ModelManager } from "../components/ModelManager";
 import { ReleaseManager } from "../components/ReleaseManager";
 import { getReleaseRecents, touchReleaseRecent } from "../releaseRecents";
@@ -123,6 +124,18 @@ export function Workspace({
     getReleaseRecents(status.path),
   );
   const [sidebarWidth, setSidebarWidth] = useState(230);
+
+  // A project of an older version has ports to assign. Said once per opening.
+  useEffect(() => {
+    if (status.mode !== "exclusive") return;
+    api
+      .get<{ releases: unknown[] }>("/releases/unassigned-ports")
+      .then((r) => {
+        if (r.releases.length > 0)
+          toast("This project is from an older version. Check whose ports its releases have: Manage Releases.");
+      })
+      .catch(() => {});
+  }, [status.path, status.mode, toast]);
 
   // Re-read recents when the open project changes (ids are per-project).
   useEffect(() => {
@@ -645,7 +658,8 @@ export function Workspace({
           recentReleaseIds={recentReleaseIds}
           onSelectRelease={async (id) => {
             try {
-              await api.post(`/releases/${id}/activate`);
+              const { kept_as } = await api.post<{ kept_as: string | null }>(`/releases/${id}/activate`);
+              if (kept_as) toast(keptMessage(kept_as));
               refreshAll();
             } catch (e) {
               toast(`Switch release failed: ${(e as Error).message}`);
@@ -667,6 +681,8 @@ export function Workspace({
             <div className="baseline-banner">
               <span>
                 🔒 Viewing baseline <b>{status.active_release}</b> — read-only snapshot.
+                {status.active_model_in_release === false &&
+                  " It has no ports of this model. Baselines made with version 3.4 or older hold only the model that was open."}
               </span>
               <button
                 className="scope-btn"

@@ -2,6 +2,25 @@
 
 This beta fixes problems found while using beta.2, and reworks how the AI looks things up in AI Chat, Target Tests and AI Generation.
 
+> ⚠ **This version changes the project format.** Don't use older versions on a project that this one has opened for editing. They can't open it any more and only say "Internal Server Error". An older version that tries it on a shared project can also keep it locked for about 10 minutes. **Update the app on every PC first,** and keep a copy of important projects.
+
+## 🗃️ Releases: every model keeps its own ports
+- **Fixed: switching releases could hide ports, or put one model's ports into another.** A release had only one list of ports, of whichever model was open. Now it keeps the ports of every model, and switching releases switches all of them.
+- **Baselines hold every model.** Before, they held only the model that was open. **Compare** and the baseline view say so when an older baseline doesn't have the model.
+- **A branch starts with its own release's ports,** also when another release is open.
+- **Your existing projects are converted when you open them for editing.** Each old list goes to the model it clearly fits. **Manage Releases** shows what was chosen, so you can correct it, and asks you when it isn't clear. Nothing is deleted, and opening a project to view it changes nothing.
+- **Ports that belong to no release are kept.** After you delete the open release, the table still shows ports. If you change them and then open another release, they're saved as a release named **Kept ports**.
+- **Renaming a column** now renames it in every release and baseline. A deleted column stays in baselines.
+- **While a baseline is open, imports and copied models are refused.** They would have been lost when you left it.
+- **Fixed: a copied model could have old ports, or none.**
+- **Shared projects:** the app asks before it converts one, because everyone who works with it needs this version afterwards. A Sync Worker of an older version is replaced first.
+- **Fixed: a push that stopped at the very end could look like a conflict** and leave a conflict copy. While a project with a conflict stayed open, a new copy was saved at every check.
+- **A model with ports in another release** can't be deleted for good by mistake.
+
+## 📓 A log of the whole app (new)
+- **Set a log folder in Preferences → Paths,** and the app writes down what you do, what it does and how long it takes, what the project's data looks like and how well the ports match. It also logs every AI conversation, errors, and moments when the window doesn't react. Passwords and keys are left out. A folder that is slow or gone never holds up the app: it goes on writing as soon as it can.
+- **The Gemini key is no longer part of the address the app calls,** where error messages could show it.
+
 ## 🤖 AI Chat and Target Tests: better lookups, no lost answers
 - **The agent can find things from plain words.** Before, it had to guess keywords, and then read whole files. It can now search for a symbol by meaning ("window pinch current limit" finds `pinch_thresh_ma`), see a function's code directly, and ask who writes, reads or calls something.
 - **It tells writes from reads, calls and comments,** also in code split over `#if` branches, and it isn't misled by a Code Map built from an older copy of the source.
@@ -37,7 +56,7 @@ This beta fixes problems found while using beta.2, and reworks how the AI looks 
 - **Fixed: listing the functions of a file the parser can't fully read took seconds,** and minutes for a very large one, because two parsers kept handing it to each other.
 
 ## 🎯 Target Tests: logs for trying it on an ECU
-- **New: a log folder,** in **Preferences → Paths**. Every connection check, run, debug session and AI answer writes a text file there with everything sent to winIDEA and its replies, so a problem on your bench can be found from the files.
+- **New: logs of the target,** in the log folder. Every connection check, run, debug session and AI answer writes a text file there with everything sent to winIDEA and its replies, so a problem on your bench can be found from the files.
 - **The connection check says when winIDEA's SDK is for another Python version,** and what to do. The app needs winIDEA 9.21.408 or newer, or a matching SDK in a folder of its own.
 - **Fixed: a script the AI tried could change variables although memory writes were off,** when it was written in an unusual way.
 - **Stop now also ends a script the AI is trying,** which has the same time limit as a test.

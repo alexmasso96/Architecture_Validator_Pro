@@ -45,6 +45,24 @@ def shorten(value: Any, limit: int = MAX_VALUE) -> str:
     return text if len(text) <= limit else f"{text[:limit]} … ({len(text)} characters)"
 
 
+_LOGIN = re.compile(r"""(?:(?<=://)|(?<![\w/]))[^\s/:@"']{1,100}:[^\s"']{1,200}@(?=[\w\[])""")
+_IN_URL = re.compile(r"""([?&](?:api_?key|key|(?:access_|refresh_)?token|password|passwd|pwd|secret|sig)=)[^&\s"')]+""", re.I)
+_NAMED = re.compile(r"""(["'](?:api_?key|(?:access_|refresh_|session_)?token|password|passphrase|secret|authorization|x-api-key|x-goog-api-key)["']\s*:\s*)(["'])(?:\\.|(?!\2)[^\\\n])*\2""", re.I)
+_KEYS = re.compile(r"\b(Bearer\s+)[\w.~+/=-]{8,}|\b(sk-|gh[opsu]_|github_pat_|AIza|tid=)[\w;=:.-]{12,}", re.I)
+
+
+def clean(text: str) -> str:
+    """Text without passwords and keys: logins and keys in addresses (also in a
+    library's error text or a traceback), fields named like a secret, and what
+    looks like a key."""
+    if "@" in text:
+        text = _LOGIN.sub("•••@", text)
+    if "=" in text:
+        text = _IN_URL.sub(r"\1•••", text)
+    text = _NAMED.sub(r"\1\2•••\2", text)
+    return _KEYS.sub(lambda m: (m[1] or m[2]) + "•••", text)
+
+
 class TargetLog:
     """Appends to one log file. An empty path makes a log that does nothing."""
 
@@ -89,7 +107,7 @@ class TargetLog:
     def write(self, tag: str, text: str) -> None:
         if not self.path:
             return
-        lines = str(text).splitlines() or [""]
+        lines = clean(str(text)).splitlines() or [""]
         out = f"{_now()} {tag:<8}{lines[0]}\n" + "".join(f"{'':21}{s}\n" for s in lines[1:])
         with self._lock:
             if self._size > MAX_FILE:

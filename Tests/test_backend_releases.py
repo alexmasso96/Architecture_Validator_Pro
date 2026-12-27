@@ -26,10 +26,9 @@ def project_path():
         db = make_project_db(
             path,
             layout=[("TC. ID", "Static Text", True)],
-            models=[{"name": "Arch_A", "status": "In Work", "rows": []}],
-            releases=[{"name": "R1", "description": "first",
-                       "rows": [{"TC. ID": {"text": "1"}},
-                                {"TC. ID": {"text": "2"}}]}],
+            models=[{"name": "Arch_A", "status": "In Work",
+                     "rows": [{"TC. ID": {"text": "1"}}, {"TC. ID": {"text": "2"}}]}],
+            releases=[{"name": "R1", "description": "first"}],
         )
         db.close()
         yield path
@@ -100,8 +99,11 @@ def _port_ids(client, mid):
 def test_activate_swaps_table_rows(client):
     # Bug fix: activating a release must move its snapshot into the table.
     mid = _mid(client)
-    # R2 starts empty and active; the model's working rows are empty too.
+    # R2 is active and goes on with R1's ports, which are then deleted there.
     client.post("/api/releases", json={"name": "R2"}, headers=AUTH)
+    assert _port_ids(client, mid) == ["1", "2"]
+    for _ in range(2):
+        assert client.delete(f"/api/models/{mid}/ports/0", headers=AUTH).status_code == 200
     assert _port_ids(client, mid) == []
     # Activating R1 loads its 2-row snapshot into architecture_rows.
     rid = _id_of(client, "R1")
@@ -118,9 +120,9 @@ def test_activate_roundtrip_preserves_edits(client):
     # Work under R1, edit row 0.
     client.post(f"/api/releases/{r1}/activate", headers=AUTH)
     client.patch(f"/api/models/{mid}/ports/0", json={"updates": {"TC. ID": "EDITED"}}, headers=AUTH)
-    # Switch to R2 (empty) and back to R1 — the edit survives.
+    # Switch to R2 and back to R1 — the edit survives, and only there.
     client.post(f"/api/releases/{r2['id']}/activate", headers=AUTH)
-    assert _port_ids(client, mid) == []
+    assert _port_ids(client, mid) == ["1", "2"]
     client.post(f"/api/releases/{r1}/activate", headers=AUTH)
     assert _port_ids(client, mid) == ["EDITED", "2"]
 

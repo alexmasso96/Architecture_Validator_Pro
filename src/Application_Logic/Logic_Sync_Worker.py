@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 TRACKED_FILE = "tracked.json"
 PID_FILE = "worker.pid"
+FORMAT_FILE = "worker.format"      # which project format the worker knows
 CLAIM_FILE = "worker.claim"
 STATUS_FILE = "status.json"
 HOLD_FILE = "hold.json"
@@ -175,6 +176,7 @@ class SyncWorker:
         self.min_check = min_check
         self._next_poll: dict = {}
         self._blocked: set = set()
+        self._kept: dict = {}        # per project: its files' state, and the conflict copy
         self._active = 0
         self._wake = threading.Event()
         # During "Sync now", the synced statuses wait until it has looked busy
@@ -322,6 +324,10 @@ class SyncWorker:
             # Nobody has to open a project for it to stay current.
             self._first_copy(entry)
         state = engine.local_state(entry["local"])
+        if (state["pending"] and manifest["revision"] > state["base"]
+                and FileLockManager.check_lock(entry["remote"])["status"] == "unlocked"):
+            engine.settle(entry["local"], entry["remote"], self.username)
+            state = engine.local_state(entry["local"])
         session = self.store.session(entry)
         editing = bool(session) and session.get("mode") == "exclusive"
         if manifest["revision"] > state["base"] and not editing:
@@ -403,12 +409,30 @@ class SyncWorker:
     def _keep_conflict(self, entry: dict, reason: str) -> None:
         """Saves work that can't be published, then returns to the shared copy once
         no session has the local copy open. Nothing is ever merged."""
-        copy = engine.save_conflict_copy(entry["local"], entry["remote"], self.username)
+        # Once is enough for the same work, however long the project stays open.
+        now, last = _file_state(entry["local"]), self._kept.get(entry["project_uuid"])
+        if last and last[0] == now and os.path.exists(last[1]):
+            copy = last[1]
+        else:
+            copy = engine.save_conflict_copy(entry["local"], entry["remote"], self.username)
+            self._kept[entry["project_uuid"]] = (_file_state(entry["local"]), copy)
         self._set_status(entry, STATE_CONFLICT,
                          f"{reason} Your work was saved as {os.path.basename(copy)}.",
                          conflict_copy=copy)
         if self.store.session(entry) is None:
             engine.clone(entry["remote"], entry["local"])
+
+
+def _file_state(path: str) -> tuple:
+    """Changes whenever something is written to the database."""
+    state = []
+    for name in (path, path + "-wal"):
+        try:
+            info = os.stat(name)
+            state.append((info.st_size, info.st_mtime_ns) if info.st_size else None)
+        except OSError:
+            state.append(None)
+    return tuple(state)
 
 
 _claims: dict = {}
@@ -445,6 +469,8 @@ def claim_worker(store: SyncStore) -> bool:
         return False
     if not _hold_claim(store):
         return False
+    write_json(os.path.join(store.root, FORMAT_FILE),
+               {"pid": os.getpid(), "format": engine.DB_SCHEMA_VERSION})
     write_json(pid_path, os.getpid())
     return True
 
@@ -471,6 +497,30 @@ def run_until(worker: SyncWorker, stop: threading.Event) -> None:
 def worker_running(store: SyncStore) -> bool:
     pid = read_json(os.path.join(store.root, PID_FILE))
     return bool(pid) and _alive(pid)
+
+
+def worker_outdated(store: SyncStore) -> bool:
+    """Whether the running worker is from an app with an older project format. It
+    would publish a project without what it doesn't know."""
+    pid = worker_pid(store)
+    if pid is None:
+        return False
+    says = read_json(os.path.join(store.root, FORMAT_FILE)) or {}
+    return says.get("pid") != pid or says.get("format", 0) < engine.DB_SCHEMA_VERSION
+
+
+def replace_outdated(store: SyncStore, wait: float = 20) -> bool:
+    """Has an outdated worker finish and exit. False if it's still there."""
+    if not worker_outdated(store):
+        return True
+    request_quit(store)
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if not worker_running(store):
+            return True
+        time.sleep(0.1)
+    remove_file(os.path.join(store.root, QUIT_REQUEST))
+    return not worker_outdated(store)
 
 
 def request_sync_now(store: SyncStore) -> None:

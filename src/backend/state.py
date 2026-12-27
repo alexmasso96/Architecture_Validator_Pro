@@ -17,18 +17,20 @@ import base64
 import logging
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import uuid
 from typing import Optional
 
-from Application_Logic.Logic_Database import ProjectDatabase, is_network_path
+from Application_Logic.Logic_Database import NewerProjectError, ProjectDatabase, is_network_path
 from Application_Logic.Logic_Architecture_Models import ArchitectureManager
 from Application_Logic.Logic_Release_Manager import ReleaseManager
 from Application_Logic.Logic_Security import SecurityManager
 from Application_Logic.Logic_File_Locking import (
     FileLockManager, LOCK_HEARTBEAT_INTERVAL_SECONDS,
 )
+from Application_Logic import Logic_App_Log as app_log
 from Application_Logic import Logic_Crypto as crypto
 
 from .events import EventBus
@@ -43,11 +45,26 @@ class ProjectError(RuntimeError):
     """Raised for expected project-lifecycle failures (surfaced as 4xx)."""
 
 
+class SharedUpgradeNeeded(ProjectError):
+    """Editing would give a shared project a format older apps can't read."""
+
+    def __init__(self):
+        super().__init__(
+            "This shared project was made with an older version of the app. Opening it for "
+            "editing converts it, and then everyone who works with it needs this version or a "
+            "newer one. Update the app on every PC first: an older one that still tries to open it "
+            "can keep the project locked for a while. You can also open it to view, which changes "
+            "nothing.")
+
+
 class AppState:
     def __init__(self, bus: EventBus,
                  heartbeat_interval: float = LOCK_HEARTBEAT_INTERVAL_SECONDS) -> None:
         self.bus = bus
         self._lock = threading.RLock()
+        # Held while ports are read, changed and saved, and while a release is opened.
+        # Taken before _lock, never after it.
+        self.ports_lock = threading.RLock()
         self._heartbeat_interval = heartbeat_interval
 
         self.db: Optional[ProjectDatabase] = None
@@ -307,7 +324,8 @@ class AppState:
         return self.open_project(path, MODE_EXCLUSIVE, password)
 
     def open_project(self, path: str, mode: str = MODE_EXCLUSIVE,
-                     password: Optional[str] = None, progress=None) -> dict:
+                     password: Optional[str] = None, progress=None,
+                     convert_shared: bool = False) -> dict:
         """Open an existing .arch. ``mode`` is 'exclusive' or 'view'.
 
         Plaintext (legacy/dev) projects open directly. Encrypted projects need
@@ -322,7 +340,7 @@ class AppState:
             if not os.path.exists(path) and self.sync_store().find(path) is None:
                 raise ProjectError(f"No such file: {path}")
 
-            local = self._sync_open(path, mode, progress or self._announce_sync)
+            local = self._sync_open(path, mode, progress or self._announce_sync, convert_shared)
             if local is not None:
                 path = local
 
@@ -333,7 +351,7 @@ class AppState:
             # may only exist once it's synced. Asking for the password must not
             # leave that lock behind, or the retry finds the project locked by us.
             try:
-                cipher = self._resolve_cipher_on_open(path, password)
+                cipher = self._resolve_cipher_on_open(path, password, upgrade=mode == MODE_EXCLUSIVE)
             except BaseException:
                 self._abandon_sync_open(mode)
                 raise
@@ -347,13 +365,30 @@ class AppState:
                     raise ProjectError(f"Locked by another session: {msg}")
 
             db = ProjectDatabase()
-            db.open(path)
+            try:
+                # Viewing leaves the format alone: older apps can't open it after.
+                db.open(path, upgrade=mode == MODE_EXCLUSIVE)
+            except (NewerProjectError, sqlite3.DatabaseError) as e:
+                db.close()
+                self._release_after_failed_open(path, mode)
+                raise ProjectError(str(e)) from e
             # Attach the cipher BEFORE _wire (registry loads read encrypted rows)
             # and before read-only (reads still need to decrypt in view mode).
             if cipher is not None:
                 db.set_block_cipher(cipher)
             if mode == MODE_VIEW:
                 db.set_read_only(True)   # PRAGMA query_only=ON
+            else:
+                from Application_Logic.Logic_Release_Rows import convert
+                try:
+                    convert(db)
+                except Exception as e:  # noqa: BLE001 — the old lists are untouched
+                    logger.exception("Couldn't convert %s", path)
+                    db.close()
+                    self._release_after_failed_open(path, mode)
+                    raise ProjectError("This project is from an older version and couldn't be "
+                                       f"converted: {e}. Nothing is lost. It can still be opened "
+                                       "to view.") from e
             self._db_file = path
             self._encrypted = encrypted
             self._password = password
@@ -361,44 +396,21 @@ class AppState:
             self._wire(db, path, mode)
             self._sync_session_started()
             self.bus.publish("db-changed", {"reason": "open"})
+            app_log.describe_project(db, f"Opened ({mode})")
+            app_log.describe_matches(db, f"Opened ({mode})")
             return self.status()
-
-    def flush_active_model_to_release(self) -> None:
-        """Sync the active model's working rows (architecture_rows) into the
-        active release's release_rows.
-
-        The React table edits architecture_rows directly; release_rows is the
-        per-release snapshot the lineage/baselines read. Keeping them in sync on
-        save (and on release switch) is what makes activating a release actually
-        change the table — see activate_release. No-op for a frozen baseline
-        (write-protected) or a read-only DB.
-        """
-        if self.db is None or getattr(self.db, "read_only", False):
-            return
-        mgr_a = self.arch_manager
-        rm = self.release_manager
-        if mgr_a is None or rm is None:
-            return
-        model = mgr_a.get_active_model()
-        rel = rm.get_active_release()
-        if model is None or model.id is None or rel is None or rel.id is None:
-            return
-        if rel.is_baseline:
-            return  # frozen snapshot — never overwrite
-        self.db.save_release_rows(rel.id, self.db.get_model_rows(model.id))
 
     def save_project(self) -> dict:
         """Persist pending work: commit, checkpoint.
 
         In the worker the .arch *is* the live DB — routers mutate it directly —
         so 'save' is a durability barrier (commit + WAL checkpoint), not a
-        table-flush like the Qt app. We do still flush the active model's working
-        rows into the active release snapshot so release_rows stays authoritative.
+        table-flush like the Qt app. The table is the open release's ports; they are
+        copied to it when another release is opened (ReleaseManager.activate_release).
         """
         with self._lock:
             db = self.require_edit()
             try:
-                self.flush_active_model_to_release()
                 db.commit()
                 try:
                     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -438,11 +450,16 @@ class AppState:
                 active_model = active.name if active else None
                 model_count = len([m for m in self.arch_manager.models if not m.is_deleted])
             active_release_is_baseline = False
+            model_in_release = True      # a baseline of an older version has one model
             if self.release_manager is not None:
                 active_r = self.release_manager.get_active_release()
                 active_release = active_r.name if active_r else None
                 active_release_id = active_r.id if active_r else None
                 active_release_is_baseline = bool(active_r and active_r.is_baseline)
+                if active_release_is_baseline and self.arch_manager is not None:
+                    shown = self.arch_manager.active_model_id
+                    model_in_release = shown is None or self.db.release_has_model(
+                        active_r.id, shown)
                 release_count = len(self.release_manager.releases)
             return {
                 "open": self.is_open,
@@ -455,6 +472,7 @@ class AppState:
                 "active_release": active_release,
                 "active_release_id": active_release_id,
                 "active_release_is_baseline": active_release_is_baseline,
+                "active_model_in_release": model_in_release,
                 "model_count": model_count,
                 "release_count": release_count,
                 "lock_info": self.lock_info,
@@ -514,7 +532,7 @@ class AppState:
         db.set_meta("master_password_hash", SecurityManager.hash_password(password))
         return cipher
 
-    def _resolve_cipher_on_open(self, path: str, password: Optional[str]):
+    def _resolve_cipher_on_open(self, path: str, password: Optional[str], upgrade: bool = True):
         """Resolve the per-block cipher for an existing file, migrating a legacy
         whole-file (ARCHENC1) project in place. Returns the cipher, or None for a
         plaintext/test-bypass project. Raises PasswordRequired/PasswordInvalid."""
@@ -522,7 +540,7 @@ class AppState:
         if crypto.is_encrypted_file(path):
             if not password:
                 raise crypto.PasswordRequired("Master password required.")
-            return self._migrate_legacy_encrypted(path, password)
+            return self._migrate_legacy_encrypted(path, password, upgrade)
         if not crypto.is_plaintext_sqlite(path):
             raise ProjectError("Unrecognized project file format.")
         scheme, salt_b64, canary = self._peek_enc_meta(path)
@@ -556,7 +574,7 @@ class AppState:
         finally:
             conn.close()
 
-    def _migrate_legacy_encrypted(self, path: str, password: str):
+    def _migrate_legacy_encrypted(self, path: str, password: str, upgrade: bool = True):
         """One-time: decrypt a legacy ARCHENC1 whole-file project to a temp DB,
         encrypt all content columns per-block, then write the plaintext SQLite
         back over ``path``. Returns the cipher."""
@@ -565,7 +583,7 @@ class AppState:
         db_file = self._provision_db_file(path, encrypted=True)
         crypto.decrypt_file(path, db_file, password)   # PasswordInvalid on wrong pw
         db = ProjectDatabase()
-        db.open(db_file)               # create_schema=True runs any v→4 upgrade
+        db.open(db_file, upgrade=upgrade)     # viewing leaves the format alone
         try:
             cipher = migrate_to_per_block(db, password, meta_keys=ENCRYPTED_META_KEYS)
             db.commit()
@@ -687,7 +705,8 @@ class AppState:
             self.sync_store().add(remote, user)
             return self.open_project(remote, MODE_EXCLUSIVE, self._password, progress)
 
-    def _sync_open(self, path: str, mode: str, progress) -> Optional[str]:
+    def _sync_open(self, path: str, mode: str, progress,
+                   convert_shared: bool = False) -> Optional[str]:
         """Prepares a tracked project and returns its local copy, or None for a
         project that isn't shared. A project with a manifest beside it is tracked
         here too, so nobody edits the shared copy behind the others' backs. If the
@@ -707,6 +726,11 @@ class AppState:
 
         token = uuid.uuid4().hex
         reachable = os.path.isfile(entry["remote"])
+        from Application_Logic.Logic_Sync_Worker import replace_outdated
+        if mode == MODE_EXCLUSIVE and not replace_outdated(store):
+            raise ProjectError("A Sync Worker of an older version is still running, and would "
+                               "publish this project without everything in it. Quit it from its "
+                               "icon in the menu bar or tray, then open the project again.")
         if mode == MODE_EXCLUSIVE:
             if not reachable:
                 raise ProjectError("The shared copy can't be reached, so the project "
@@ -717,6 +741,10 @@ class AppState:
                 self.lock_info = FileLockManager.check_lock(entry["remote"])
                 raise ProjectError(f"Locked by another session: {msg}")
         try:
+            if mode == MODE_EXCLUSIVE and not convert_shared:
+                manifest = engine.read_manifest(entry["remote"])
+                if manifest and engine.is_older(manifest):
+                    raise SharedUpgradeNeeded()
             if not os.path.exists(entry["local"]):
                 if not reachable:
                     raise ProjectError("The shared copy can't be reached, and there's "
@@ -728,7 +756,14 @@ class AppState:
             elif reachable:
                 local = engine.local_state(entry["local"])
                 manifest = engine.read_manifest(entry["remote"])
-                if manifest and manifest["revision"] > local["base"]:
+                if local["pending"] and mode == MODE_EXCLUSIVE:
+                    # Our own push that stopped near the end isn't someone else's work.
+                    engine.settle(entry["local"], entry["remote"], user)
+                    local = engine.local_state(entry["local"])
+                    manifest = engine.read_manifest(entry["remote"])
+                if local["pending"] and local["dirty"]:
+                    pass                    # to view: the worker completes the push
+                elif manifest and manifest["revision"] > local["base"]:
                     if local["dirty"]:
                         engine.save_conflict_copy(entry["local"], entry["remote"], user)
                         engine.clone(entry["remote"], entry["local"])
@@ -758,6 +793,16 @@ class AppState:
                 FileLockManager.release_lock(entry["remote"], token)
             except Exception:  # noqa: BLE001
                 logger.warning("Error releasing the shared lock", exc_info=True)
+
+    def _release_after_failed_open(self, path: str, mode: str) -> None:
+        """The lock taken for a project that then couldn't be opened."""
+        if self.sync_entry is not None:
+            self._abandon_sync_open(mode)
+        elif mode == MODE_EXCLUSIVE:
+            try:
+                FileLockManager.release_lock(path)
+            except Exception:  # noqa: BLE001
+                logger.warning("Error releasing the lock", exc_info=True)
 
     def _use_worker_lock_watch(self, store, entry: dict) -> None:
         """The always-running worker may have watched this lock for hours, so a

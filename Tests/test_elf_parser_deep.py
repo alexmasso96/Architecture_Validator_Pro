@@ -12,11 +12,21 @@ import logging
 import tempfile
 from pathlib import Path
 
-logging.disable(logging.CRITICAL)
+import pytest
+
 sys.path.append(os.path.abspath("src"))
 
 from core.elf_parser import ELFParser
 from Application_Logic.Logic_Database import ProjectDatabase
+
+
+@pytest.fixture(autouse=True)
+def _quiet():
+    """Only for these tests: it applies to the whole process."""
+    logging.disable(logging.CRITICAL)
+    yield
+    logging.disable(logging.NOTSET)
+
 
 ELF = str(Path(__file__).parent / "Resources" / "sample.elf")
 

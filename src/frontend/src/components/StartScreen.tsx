@@ -22,6 +22,7 @@ function timeAgo(ms: number): string {
 interface UnlockTarget {
   path: string;
   mode: ProjectMode;
+  convertShared?: boolean;
   error?: string | null;
 }
 
@@ -111,18 +112,26 @@ export function StartScreen({
     onOpened(await api.get<ProjectStatus>("/project/status"));
   }
 
-  async function doOpen(path: string, mode: ProjectMode, password?: string) {
+  async function doOpen(path: string, mode: ProjectMode, password?: string, convertShared = false) {
     setPicker(null);
     setBusy(true);
     setErr(null);
     try {
-      await api.post("/project/open", { path, mode, password });
+      await api.post("/project/open", { path, mode, password, convert_shared: convertShared });
       setUnlock(null);
       await finishOpen(path);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) setUnlock({ path, mode });
+      if (e instanceof ApiError && (e.body as { code?: string } | undefined)?.code === "shared_upgrade") {
+        // Everyone who works with the project needs this version afterwards.
+        if (window.confirm(`${e.detail}\n\nConvert the shared project now?`)) {
+          setBusy(false);
+          await doOpen(path, mode, password, true);
+          return;
+        }
+        setUnlock(null);
+      } else if (e instanceof ApiError && e.status === 401) setUnlock({ path, mode, convertShared });
       else if (e instanceof ApiError && e.status === 403)
-        setUnlock({ path, mode, error: "Incorrect master password." });
+        setUnlock({ path, mode, convertShared, error: "Incorrect master password." });
       else {
         setErr(e instanceof ApiError ? e.detail : String(e));
         setUnlock(null);
@@ -294,7 +303,7 @@ export function StartScreen({
           busy={busy}
           error={unlock.error}
           onCancel={() => setUnlock(null)}
-          onSubmit={(pw) => doOpen(unlock.path, unlock.mode, pw)}
+          onSubmit={(pw) => doOpen(unlock.path, unlock.mode, pw, unlock.convertShared)}
         />
       )}
 

@@ -26,7 +26,37 @@ from .jobs import JobManager
 from .state import AppState, ProjectError
 
 
+def _describe_result(state: AppState):
+    """After a job that changes the data: what the data looks like now."""
+    from Application_Logic import Logic_App_Log as app_log
+
+    def describe(job) -> None:
+        if job.status != "done" or not state.is_open:
+            return
+        kind = job.kind
+        if kind not in ("import_symbols", "parse_elf", "import_source", "import_objects",
+                        "fuzzy_rematch", "build_code_map", "run_calltree_tests"):
+            return
+        with _worker_db(state) as wdb:
+            if kind.startswith("import") or kind == "parse_elf":
+                app_log.describe_project(wdb, f"After {kind}")
+            if kind in ("import_symbols", "parse_elf", "import_source", "fuzzy_rematch"):
+                app_log.describe_matches(wdb, f"After {kind}")
+            if kind in ("build_code_map", "import_objects"):
+                rid = (job.result or {}).get("release_id") if isinstance(job.result, dict) else None
+                app_log.describe_code_map(
+                    wdb.get_release_code_map(rid or wdb.get_active_release_id()) or {}, f"After {kind}")
+            if kind == "import_objects":
+                from Application_Logic.Logic_Object_Import import REPORT_KEY
+                app_log.write("OBJECTS", wdb.get_meta(
+                    f"{REPORT_KEY}:{job.result['release_id']}") or "")
+            if kind == "run_calltree_tests":
+                app_log.describe_verdicts(wdb, f"After {kind}")
+    return describe
+
+
 def register_handlers(jobs: JobManager, state: AppState) -> None:
+    jobs.on_end = _describe_result(state)
     jobs.register("_demo", _demo_handler)
     jobs.register("release_diff", _make_release_diff(state))
     jobs.register("summarize_changes", _make_summarize_changes(state))
@@ -212,7 +242,7 @@ def _make_fuzzy_rematch(state: AppState):
         from Application_Logic.Logic_Symbol_Matcher import (
             SymbolMatcher, search_specs_from_layout, rematch_rows,
         )
-        state.require_edit()
+        state.require_table_edit()
         # The active release's symbol files — all components, one match pool.
         hashes = [params["elf_hash"]] if params.get("elf_hash") else state.active_elf_hashes()
         main_db = state.require_open()
@@ -237,7 +267,7 @@ def _make_fuzzy_rematch(state: AppState):
                 rows = wdb.get_model_rows(mid)
                 changed = rematch_rows(rows, specs, matcher)
                 if changed:
-                    wdb.save_model_rows(mid, rows)
+                    wdb.save_model_rows(mid, rows, for_release=active_rid)
                 total += changed
             wdb.commit()
         return {"cells_changed": total, "models": len(model_ids)}
@@ -780,7 +810,7 @@ def _make_run_calltree_tests(state: AppState):
                                         mains=None if variable_test else mains.get(mid, []),
                                         min_match_score=params.get("min_match_score"),
                                         variable_test=variable_test)
-                wdb.save_model_rows(mid, rows)
+                wdb.save_model_rows(mid, rows, for_release=binding["release_id"])
                 summary.append({"model_id": mid, "model": names.get(mid, ""),
                                 "counts": counts, "has_code_map": bool(code_map)})
                 desc = (f"Call-tree test '{col_name}' run: "

@@ -20,6 +20,8 @@ import uuid
 from contextlib import contextmanager
 from typing import Optional
 
+from Application_Logic import Logic_App_Log as app_log
+
 # Override via environment: ARCH_SQLITE_JOURNAL_MODE=DELETE for network shares
 _JOURNAL_MODE = os.environ.get("ARCH_SQLITE_JOURNAL_MODE", "WAL").upper()
 
@@ -51,7 +53,22 @@ def _timed(label: str, **extra):
     detail = " ".join(f"{k}={v}" for k, v in extra.items())
     _perf_logger.info("[PERF] %-45s %6.1f ms  %s", label, ms, detail)
 
-DB_SCHEMA_VERSION = 5
+# 6: a release keeps the ports of every model (release_model_rows). Before, it had
+# one list, of whichever model was open.
+DB_SCHEMA_VERSION = 6
+# The last version whose apps don't check for a newer project themselves.
+_UNCHECKED_VERSION = 5
+# Column renames since a project was converted, for its old lists of ports.
+OLD_ROWS_RENAMES = "release_rows_renames"
+_TOO_NEW = ("This project was saved by a newer version of Architecture Validator Pro. "
+            "Update the app to open it.")
+
+
+class NewerProjectError(RuntimeError):
+    """The project's format is newer than this app knows."""
+
+    def __init__(self):
+        super().__init__(_TOO_NEW)
 
 # Component name given to a release's symbol file when none is chosen — and to
 # the single ELF of a project created before releases had several files.
@@ -111,9 +128,31 @@ class _TxnSerializedConnection:
     def __init__(self, conn: sqlite3.Connection):
         self._raw = conn
         self._txn_lock = threading.RLock()
+        self._began = 0.0
+
+    # Slow database work goes into the app log: on a share, or with a virus
+    # scanner looking on, it's what makes the app wait.
+    def _timed_call(self, fn, sql, *args):
+        began = time.monotonic()
+        try:
+            return fn(sql, *args)
+        finally:
+            took = time.monotonic() - began
+            if took >= app_log.SLOW_DB:
+                app_log.write("DB", f"{took:.2f} s: {' '.join(str(sql).split())[:300]}")
+
+    def execute(self, sql, *args):
+        return self._timed_call(self._raw.execute, sql, *args)
+
+    def executemany(self, sql, *args):
+        return self._timed_call(self._raw.executemany, sql, *args)
 
     def __enter__(self):
+        waited = time.monotonic()
         self._txn_lock.acquire()
+        self._began = time.monotonic()
+        if self._began - waited >= app_log.SLOW_DB:
+            app_log.write("DB", f"waited {self._began - waited:.2f} s for another transaction")
         try:
             self._raw.__enter__()
         except BaseException:
@@ -125,7 +164,10 @@ class _TxnSerializedConnection:
         try:
             return self._raw.__exit__(exc_type, exc, tb)
         finally:
+            took = time.monotonic() - self._began
             self._txn_lock.release()
+            if took >= app_log.SLOW_DB:
+                app_log.write("DB", f"a transaction took {took:.2f} s")
 
     def commit(self):
         with self._txn_lock:
@@ -231,6 +273,10 @@ def _is_network_fs_posix(db_path: str) -> bool:
     return False
 
 
+class ReleaseChangedError(Exception):
+    """The table shows another release than the one the ports were read from."""
+
+
 class BaselineLockedError(Exception):
     """Raised when a write is attempted against a frozen (is_baseline=1) release.
     Unfreeze the baseline (master-password gated) to make it editable."""
@@ -312,8 +358,12 @@ class ProjectDatabase:
     def is_open(self) -> bool:
         return self._conn is not None
 
-    def open(self, db_path: str, create_schema: bool = True, apply_journal: bool = True):
+    def open(self, db_path: str, create_schema: bool = True, apply_journal: bool = True,
+             upgrade: bool = True):
         """Open the project DB.
+
+        ``upgrade`` False leaves an older project's format as it is, for opening
+        one to view: older apps can't open it once it's upgraded.
 
         `create_schema`/`apply_journal` default True for the primary connection.
         A secondary connection to an already-open file (e.g. the Code Map worker's
@@ -345,7 +395,7 @@ class ProjectDatabase:
         self._conn.execute("PRAGMA busy_timeout=5000")
         if create_schema:
             logger.info("Creating/validating project database schema…")
-            self._create_schema()
+            self._create_schema(upgrade)
 
     def _apply_journal_mode(self, db_path: str) -> str:
         """Finding F: pick a safe SQLite journal mode for the project's location.
@@ -443,7 +493,17 @@ class ProjectDatabase:
     # Schema
     # ------------------------------------------------------------------
 
-    def _create_schema(self):
+    def stored_schema_version(self) -> int:
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM project_meta WHERE key='schema_version'").fetchone()
+        except sqlite3.OperationalError:             # a new, empty file
+            return 0
+        return int(row[0]) if row else 0
+
+    def _create_schema(self, upgrade: bool = True):
+        if self.stored_schema_version() > DB_SCHEMA_VERSION:
+            raise NewerProjectError()
         self._conn.execute("BEGIN IMMEDIATE TRANSACTION;")
         try:
             self._conn.executescript("""
@@ -516,9 +576,26 @@ class ProjectDatabase:
                     row_index  INTEGER NOT NULL,
                     row_data   TEXT    NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_release_rows ON release_rows(release_id, row_index);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_release_rows_unique
                     ON release_rows(release_id, row_index);
+                -- Since version 6 every model's ports are kept per release.
+                -- release_models says which models a release has ports of, so an
+                -- empty model differs from one nothing is known about.
+                -- release_rows stays as older versions left it.
+                CREATE TABLE IF NOT EXISTS release_models (
+                    release_id INTEGER NOT NULL REFERENCES releases(id) ON DELETE CASCADE,
+                    model_id   INTEGER NOT NULL
+                               REFERENCES architecture_models(id) ON DELETE CASCADE,
+                    PRIMARY KEY (release_id, model_id)
+                );
+                CREATE TABLE IF NOT EXISTS release_model_rows (
+                    release_id INTEGER NOT NULL REFERENCES releases(id) ON DELETE CASCADE,
+                    model_id   INTEGER NOT NULL
+                               REFERENCES architecture_models(id) ON DELETE CASCADE,
+                    row_index  INTEGER NOT NULL,
+                    row_data   TEXT    NOT NULL,
+                    PRIMARY KEY (release_id, model_id, row_index)
+                );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_releases_unique_name
                     ON releases(name) WHERE is_deleted = 0;
 
@@ -1027,8 +1104,10 @@ class ProjectDatabase:
                 (DEFAULT_SYMBOL_COMPONENT,))
 
             # A project keeps this identity when it's moved or copied.
+            # Not INSERT OR IGNORE: the guard below stops exactly that.
             self._conn.execute(
-                "INSERT OR IGNORE INTO project_meta (key, value) VALUES ('project_uuid', ?)",
+                "INSERT INTO project_meta (key, value) SELECT 'project_uuid', ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM project_meta WHERE key='project_uuid')",
                 (uuid.uuid4().hex,))
 
             # Record / upgrade the schema version on the SAME connection+transaction
@@ -1042,14 +1121,36 @@ class ProjectDatabase:
                     "INSERT INTO project_meta (key, value) VALUES ('schema_version', ?)",
                     (str(DB_SCHEMA_VERSION),)
                 )
-            elif int(row[0]) < DB_SCHEMA_VERSION:
-                # v2 objects are derived caches created above via IF NOT EXISTS —
-                # no data backfill needed, just bump the recorded version.
+            elif int(row[0]) < (DB_SCHEMA_VERSION if upgrade else _UNCHECKED_VERSION):
+                # Everything new was created above. What version 6 does with the
+                # ports of older projects needs the password: Logic_Release_Rows.
+                # Not written when it's the same: in a shared project that would
+                # count as an edit, also of someone who only looks.
                 self._conn.execute(
                     "UPDATE project_meta SET value=? WHERE key='schema_version'",
-                    (str(DB_SCHEMA_VERSION),)
+                    (str(DB_SCHEMA_VERSION if upgrade else _UNCHECKED_VERSION),)
                 )
+            if row is None or upgrade:
+                # An older app would mix the models' ports up again. It doesn't
+                # look at the version, but every time it opens a project it tries
+                # to give it an identity, and this is what it then says.
+                self._conn.execute(
+                    "CREATE TRIGGER IF NOT EXISTS guard_older_app BEFORE INSERT ON project_meta "
+                    "WHEN NEW.key = 'project_uuid' AND EXISTS (SELECT 1 FROM project_meta "
+                    "WHERE key = 'project_uuid' AND value IS NOT NEW.value) "
+                    f"BEGIN SELECT RAISE(ABORT, '{_TOO_NEW}'); END")
+                # Up to 3.1.1 there was no identity. Every older app creates this
+                # index when it opens a project, and can't when a view has its name.
+                self._conn.execute("DROP INDEX IF EXISTS idx_release_rows")
+                self._conn.execute("CREATE VIEW IF NOT EXISTS idx_release_rows AS "
+                                   f"SELECT '{_TOO_NEW}' AS note")
             self._conn.commit()
+            # A shared project's local copy notes changed sections with triggers.
+            # Tables that are new since it was made need theirs.
+            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' "
+                                  "AND name LIKE 'sync\\_%' ESCAPE '\\' LIMIT 1").fetchone():
+                from .Logic_Sync_Sections import install_triggers
+                install_triggers(self._conn)
         except Exception as e:
             self._conn.rollback()
             raise e
@@ -1350,25 +1451,62 @@ class ProjectDatabase:
     # Column layout
     # ------------------------------------------------------------------
 
+    def migrate_columns(self, layout: list, renames: dict, removed) -> None:
+        """Save a changed layout. The cells follow a renamed column in every release
+        and baseline, not only in the open one. A deleted column's cells go too,
+        except in a baseline, which keeps what it recorded."""
+        from .Logic_Column_Layout import migrate_rows
+
+        def moved(text: str, gone) -> Optional[str]:
+            plain = self._dec_text("A", text)
+            if not any(json.dumps(n) in plain for n in (*renames, *gone)):
+                return None
+            return self._enc_text("A", json.dumps(migrate_rows([json.loads(plain)], renames, gone)[0]))
+
+        with self._conn:
+            if renames or removed:
+                for table, frozen in (("architecture_rows", "0"), ("release_model_rows",
+                                      "(SELECT is_baseline FROM releases WHERE id = release_id)")):
+                    rows = self._conn.execute(f"SELECT rowid, row_data, {frozen} FROM {table}").fetchall()
+                    changed = [(new, r[0]) for r in rows
+                               if (new := moved(r[1], () if r[2] else removed)) is not None]
+                    self._conn.executemany(f"UPDATE {table} SET row_data=? WHERE rowid=?", changed)
+            if renames:
+                for key, value in self._conn.execute(
+                        "SELECT key, value FROM project_meta WHERE key LIKE 'baseline\\_layout\\_%' "
+                        "ESCAPE '\\'").fetchall():
+                    data = json.loads(value)
+                    data["layout"] = [[renames.get(c[0], c[0]), *c[1:]] for c in data.get("layout") or []]
+                    self._conn.execute("UPDATE project_meta SET value=? WHERE key=?",
+                                       (json.dumps(data), key))
+                # The lists of older versions stay as they are. This is applied on reading them.
+                log = json.loads(self.get_meta(OLD_ROWS_RENAMES) or "[]") + [renames]
+                self._conn.execute("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?,?)",
+                                   (OLD_ROWS_RENAMES, json.dumps(log)))
+            self._write_column_layout(layout)
+
     def save_column_layout(self, layout: list):
+        with self._conn:
+            self._write_column_layout(layout)
+
+    def _write_column_layout(self, layout: list) -> None:
         # Visibility is tri-state: True=Show (1), False=Hide (0), None=Auto (2).
         # "Auto" is used by Init/Cyclic columns whose effective visibility is
         # computed from row content at render time.
-        with self._conn:
-            self._conn.execute("DELETE FROM column_layout")
-            rows = []
-            for i, col in enumerate(layout):
-                name = col[0]
-                col_type = col[1]
-                vis = col[2] if len(col) > 2 else True
-                visible = 2 if vis is None else (1 if vis else 0)
-                width = int(col[3]) if len(col) > 3 and col[3] is not None else 100
-                rows.append((i, name, col_type, visible, width))
-            self._conn.executemany(
-                "INSERT INTO column_layout (sort_order, col_name, col_type, col_visible, col_width)"
-                " VALUES (?,?,?,?,?)",
-                rows
-            )
+        self._conn.execute("DELETE FROM column_layout")
+        rows = []
+        for i, col in enumerate(layout):
+            name = col[0]
+            col_type = col[1]
+            vis = col[2] if len(col) > 2 else True
+            visible = 2 if vis is None else (1 if vis else 0)
+            width = int(col[3]) if len(col) > 3 and col[3] is not None else 100
+            rows.append((i, name, col_type, visible, width))
+        self._conn.executemany(
+            "INSERT INTO column_layout (sort_order, col_name, col_type, col_visible, col_width)"
+            " VALUES (?,?,?,?,?)",
+            rows
+        )
 
     def load_column_layout(self) -> list:
         cur = self._conn.execute(
@@ -1476,12 +1614,19 @@ class ProjectDatabase:
         row = cur.fetchone()
         return json.loads(self._dec_text("A", row[0])) if row else {}
 
-    def save_model_rows(self, model_id: int, rows: list):
+    def save_model_rows(self, model_id: int, rows: list, for_release: Optional[int] = None):
+        """``for_release``: the release the rows were read from, for work that takes a
+        while. If another one is open by now, nothing is saved: the table holds the
+        other release's ports."""
         with _timed("save_model_rows", model_id=model_id, rows=len(rows)):
             with self._conn:
                 self._conn.execute(
                     "DELETE FROM architecture_rows WHERE model_id=?", (model_id,)
                 )
+                # After the first write, so that nobody can switch in between.
+                if for_release is not None and self.get_active_release_id() != for_release:
+                    raise ReleaseChangedError("Another release was opened meanwhile, so nothing was "
+                                              "changed in it. Open the release and start again.")
                 self._conn.executemany(
                     "INSERT INTO architecture_rows (model_id, row_index, row_data) VALUES (?,?,?)",
                     [(model_id, i, self._enc_text("A", json.dumps(row)))
@@ -2546,6 +2691,167 @@ class ProjectDatabase:
                 f"Release {release_id} is a frozen baseline; unfreeze it to edit."
             )
 
+    # -- every model's ports, per release -------------------------------
+    # The ACTIVE release's ports are the ones in architecture_rows. A release
+    # that isn't active, and every baseline, has its own copy here.
+
+    def release_has_model(self, release_id: int, model_id: int) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM release_models WHERE release_id=? AND model_id=?",
+            (release_id, model_id)).fetchone() is not None
+
+    def get_release_model_rows(self, release_id: int, model_id: int) -> Optional[list]:
+        """A model's ports as the release has them; None when it doesn't say."""
+        if not self.release_has_model(release_id, model_id):
+            return None
+        return [json.loads(self._dec_text("A", r[0])) for r in self._conn.execute(
+            "SELECT row_data FROM release_model_rows WHERE release_id=? AND model_id=?"
+            " ORDER BY row_index", (release_id, model_id))]
+
+    def save_release_model_rows(self, release_id: int, model_id: int, rows: list,
+                                _allow_frozen: bool = False) -> None:
+        self._guard_release_writable(release_id, _allow_frozen)
+        with self._conn:
+            self._conn.execute("INSERT OR IGNORE INTO release_models VALUES (?,?)",
+                               (release_id, model_id))
+            self._conn.execute(
+                "DELETE FROM release_model_rows WHERE release_id=? AND model_id=?",
+                (release_id, model_id))
+            self._conn.executemany(
+                "INSERT INTO release_model_rows (release_id, model_id, row_index, row_data)"
+                " VALUES (?,?,?,?)",
+                [(release_id, model_id, i, self._enc_text("A", json.dumps(row)))
+                 for i, row in enumerate(rows)])
+
+    def _snapshot(self, release_id: int) -> None:
+        """All models' current ports into the release. Inside a transaction."""
+        for table in ("release_model_rows", "release_models"):
+            self._conn.execute(f"DELETE FROM {table} WHERE release_id=?", (release_id,))
+        self._conn.execute("INSERT INTO release_models (release_id, model_id)"
+                           " SELECT ?, id FROM architecture_models", (release_id,))
+        self._conn.execute(
+            "INSERT INTO release_model_rows (release_id, model_id, row_index, row_data)"
+            " SELECT ?, model_id, row_index, row_data FROM architecture_rows", (release_id,))
+
+    def snapshot_release(self, release_id: int, _allow_frozen: bool = False) -> None:
+        """Keep every model's current ports as the release's."""
+        self._guard_release_writable(release_id, _allow_frozen)
+        with self._conn:
+            self._snapshot(release_id)
+
+    def copy_release_models(self, src_id: int, dst_id: int, _allow_frozen: bool = False) -> int:
+        """One release's ports into another. Returns how many models it had."""
+        self._guard_release_writable(dst_id, _allow_frozen)
+        with self._conn:
+            for table, columns in (("release_model_rows", "model_id, row_index, row_data"),
+                                   ("release_models", "model_id")):
+                self._conn.execute(f"DELETE FROM {table} WHERE release_id=?", (dst_id,))
+                count = self._conn.execute(
+                    f"INSERT INTO {table} (release_id, {columns})"
+                    f" SELECT ?, {columns} FROM {table} WHERE release_id=?",
+                    (dst_id, src_id)).rowcount
+        return count
+
+    def drop_release_model(self, release_id: int, model_id: int) -> None:
+        """The release doesn't say anything about the model any more."""
+        with self._conn:
+            for table in ("release_model_rows", "release_models"):
+                self._conn.execute(f"DELETE FROM {table} WHERE release_id=? AND model_id=?",
+                                   (release_id, model_id))
+
+    def _table_mark(self) -> str:
+        """The same as long as no port in the table is changed."""
+        mark = hashlib.sha256()
+        for row in self._conn.execute("SELECT model_id, row_index, row_data FROM architecture_rows"
+                                      " ORDER BY model_id, row_index"):
+            mark.update(repr(tuple(row)).encode("utf-8"))
+        return mark.hexdigest()
+
+    def note_deleted_table(self) -> None:
+        """The open release was deleted. Its ports stay in the table until another is
+        opened, and aren't kept then, unless they're changed."""
+        self.set_meta("release_rows_deleted", self._table_mark())
+
+    def table_would_be_lost(self, target_id: int) -> bool:
+        """With no release open: whether opening one would throw ports away that no
+        release has."""
+        if not self._conn.execute("SELECT 1 FROM architecture_rows LIMIT 1").fetchone():
+            return False
+        if self.get_meta("release_rows_deleted") != self._table_mark():
+            return True
+        return self.is_release_frozen(target_id) and self._conn.execute(
+            "SELECT 1 FROM architecture_rows WHERE model_id NOT IN "
+            "(SELECT model_id FROM release_models WHERE release_id=?) LIMIT 1",
+            (target_id,)).fetchone() is not None
+
+    def fill_from_last(self, release_id: int) -> None:
+        """A baseline that is open becomes a release: models it says nothing about
+        get the ports of the release that was left for it, instead of none."""
+        last = self.get_meta("release_rows_last")
+        if not last:
+            return
+        with self._conn:
+            for (model_id,) in self._conn.execute("SELECT id FROM architecture_models").fetchall():
+                if (not self.release_has_model(release_id, model_id)
+                        and self.release_has_model(int(last), model_id)):
+                    self._conn.execute("DELETE FROM architecture_rows WHERE model_id=?", (model_id,))
+                    self._conn.execute(
+                        "INSERT INTO architecture_rows (model_id, row_index, row_data)"
+                        " SELECT model_id, row_index, row_data FROM release_model_rows"
+                        " WHERE release_id=? AND model_id=?", (int(last), model_id))
+
+    def switch_release(self, previous_id: Optional[int], target_id: int) -> None:
+        """Make a release the active one: keep every model's ports for the one that
+        is left, and put the target's in the table. All of it or nothing.
+
+        A model the target says nothing about keeps its current ports in a
+        release, because it was added later or comes from an older project. A
+        baseline must not show what isn't in it, so there it's empty."""
+        last_key = "release_rows_last"        # the release that was left for a baseline
+        with self._conn:
+            previous_frozen = previous_id is not None and self.is_release_frozen(previous_id)
+            if previous_id is not None and not previous_frozen:
+                self._snapshot(previous_id)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO project_meta (key, value) VALUES (?,?)",
+                    (last_key, str(previous_id)))
+            last = self.get_meta(last_key)
+            for (model_id,) in self._conn.execute("SELECT id FROM architecture_models").fetchall():
+                source: Optional[int] = target_id
+                if not self.release_has_model(target_id, model_id):
+                    if self.is_release_frozen(target_id):
+                        source = None
+                    elif previous_frozen and last and self.release_has_model(int(last), model_id):
+                        # The table holds the baseline's ports now, not a release's.
+                        source = int(last)
+                    else:
+                        continue
+                self._conn.execute("DELETE FROM architecture_rows WHERE model_id=?", (model_id,))
+                if source is not None:
+                    self._conn.execute(
+                        "INSERT INTO architecture_rows (model_id, row_index, row_data)"
+                        " SELECT model_id, row_index, row_data FROM release_model_rows"
+                        " WHERE release_id=? AND model_id=?", (source, model_id))
+            self._conn.execute("UPDATE releases SET is_active=0")
+            self._conn.execute("UPDATE releases SET is_active=1 WHERE id=?", (target_id,))
+
+    def count_release_ports(self, release_id: int) -> int:
+        """Ports of all models that aren't deleted, as the release has them."""
+        table, where, params = "release_model_rows", "AND r.release_id=?", (release_id,)
+        if self.get_active_release_id() == release_id:
+            table, where, params = "architecture_rows", "", ()
+        return self._conn.execute(
+            f"SELECT COUNT(*) FROM {table} r JOIN architecture_models m ON m.id = r.model_id"
+            f" WHERE m.is_deleted = 0 {where}", params).fetchone()[0]
+
+    def releases_with_ports_of(self, model_id: int) -> list:
+        """Names of the releases and baselines that hold ports of the model."""
+        return [r[0] for r in self._conn.execute(
+            "SELECT DISTINCT l.name FROM release_model_rows r JOIN releases l ON l.id = r.release_id"
+            " WHERE r.model_id=? AND l.is_active = 0 ORDER BY l.name", (model_id,))]
+
+    # The one list per release of older projects. Read when a project is
+    # converted, and kept.
     def get_release_rows(self, release_id: int) -> list:
         cur = self._conn.execute(
             "SELECT row_data FROM release_rows"
@@ -2553,22 +2859,6 @@ class ProjectDatabase:
             (release_id,)
         )
         return [json.loads(self._dec_text("A", r[0])) for r in cur.fetchall()]
-
-    def save_release_rows(self, release_id: int, rows: list, _allow_frozen: bool = False):
-        self._guard_release_writable(release_id, _allow_frozen)
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM release_rows WHERE release_id=?", (release_id,)
-            )
-            self._conn.executemany(
-                "INSERT INTO release_rows (release_id, row_index, row_data) VALUES (?,?,?)",
-                [(release_id, i, self._enc_text("A", json.dumps(row)))
-                 for i, row in enumerate(rows)]
-            )
-
-    def copy_release_rows(self, src_id: int, dst_id: int):
-        rows = self.get_release_rows(src_id)
-        self.save_release_rows(dst_id, rows)
 
     def get_release_column_metadata(self, release_id: int) -> dict:
         cur = self._conn.execute(
